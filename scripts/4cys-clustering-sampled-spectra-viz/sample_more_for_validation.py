@@ -12,6 +12,11 @@ and guarantees:
     never exceeds ``--max-fraction`` (default 0.5).  So a cluster with n=6 and
     2 already sampled can receive at most 1 more (floor(6 * 0.5) = 3 total).
 
+Each copied structure is also protonated (unless ``--no-add-h``): hydrogens are
+appended at the end of the file with tetrahedral geometry — 0 H on each SG,
+2 H on each CB (methylene, completing its bonds to SG and CA), and 3 H on each
+CA (methyl cap, since the backbone is truncated in this model).
+
 Run with the project environment:
 
     uv run scripts/4cys-clustering-sampled-spectra-viz/sample_more_for_validation.py
@@ -28,6 +33,8 @@ import shutil
 from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_APPROACH = REPO_ROOT / "data/test-4cys-weighted/approach1"
 DEFAULT_LABELS = DEFAULT_APPROACH / "labels.csv"
@@ -40,6 +47,123 @@ DEFAULT_OUT = (
     REPO_ROOT
     / "data/test-4cys-weighted/validation/approach1/sampled-xyz-files-for-val-II"
 )
+
+CH_BOND = 1.09                       # C-H bond length, angstrom
+TET_ANGLE = math.acos(-1.0 / 3.0)    # ideal tetrahedral angle (~109.47 deg)
+
+
+# ----------------------------------------------------------------------------
+# Hydrogen placement (tetrahedral geometry)
+# ----------------------------------------------------------------------------
+def _unit(v: np.ndarray) -> np.ndarray:
+    n = float(np.linalg.norm(v))
+    return v / n if n > 0 else v
+
+
+def _orthonormal_pair(u: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Two unit vectors spanning the plane perpendicular to unit vector ``u``."""
+    ref = np.array([1.0, 0.0, 0.0])
+    if abs(float(np.dot(u, ref))) > 0.9:
+        ref = np.array([0.0, 1.0, 0.0])
+    v = _unit(np.cross(u, ref))
+    w = _unit(np.cross(u, v))
+    return v, w
+
+
+def place_two_h(center: np.ndarray, nbr_a: np.ndarray, nbr_b: np.ndarray,
+                bond: float = CH_BOND) -> list[np.ndarray]:
+    """Two H completing a tetrahedral (methylene) carbon with two heavy bonds.
+
+    The new bonds are symmetric about the negative bisector of the two existing
+    bonds and lie in the plane perpendicular to them.
+    """
+    n1 = _unit(nbr_a - center)
+    n2 = _unit(nbr_b - center)
+    bis = _unit(n1 + n2)
+    perp = _unit(np.cross(n1, n2))
+    half = TET_ANGLE / 2.0
+    d1 = -bis * math.cos(half) + perp * math.sin(half)
+    d2 = -bis * math.cos(half) - perp * math.sin(half)
+    return [center + bond * _unit(d1), center + bond * _unit(d2)]
+
+
+def place_three_h(center: np.ndarray, nbr: np.ndarray,
+                  bond: float = CH_BOND) -> list[np.ndarray]:
+    """Three H completing a tetrahedral (methyl) carbon with one heavy bond.
+
+    A staggered tripod: each C-H makes the tetrahedral angle with the single
+    existing bond, the three spaced 120 deg apart about that bond axis.
+    """
+    u = _unit(nbr - center)          # direction toward the one heavy neighbor
+    v, w = _orthonormal_pair(u)
+    cos_t, sin_t = math.cos(TET_ANGLE), math.sin(TET_ANGLE)
+    hs = []
+    for k in range(3):
+        phi = 2.0 * math.pi * k / 3.0
+        d = cos_t * u + sin_t * (math.cos(phi) * v + math.sin(phi) * w)
+        hs.append(center + bond * _unit(d))
+    return hs
+
+
+def _parse_meta(comment: str) -> dict[str, str]:
+    """Parse ``RES=CYS CHAIN=A RESSEQ=66 ATOM=SG`` from an xyz line comment."""
+    meta: dict[str, str] = {}
+    for tok in comment.split():
+        if "=" in tok:
+            key, _, val = tok.partition("=")
+            meta[key] = val
+    return meta
+
+
+def protonate_xyz(src: Path, dst: Path) -> int:
+    """Copy ``src`` -> ``dst`` with H atoms appended; return the H count.
+
+    Heavy-atom lines are preserved verbatim.  For every CB atom, 2 H are placed
+    using its SG and CA neighbours within the same residue; for every CA atom,
+    3 H are placed using its CB neighbour.  SG atoms get none.
+    """
+    lines = src.read_text().splitlines()
+    comment = lines[1] if len(lines) > 1 else ""
+    atom_lines = lines[2:]
+
+    # Parse atoms and group by residue.
+    residues: dict[tuple[str, str, str], dict[str, np.ndarray]] = defaultdict(dict)
+    for ln in atom_lines:
+        if not ln.strip():
+            continue
+        body, _, cmt = ln.partition("#")
+        parts = body.split()
+        if len(parts) < 4:
+            continue
+        xyz = np.array([float(parts[1]), float(parts[2]), float(parts[3])])
+        meta = _parse_meta(cmt)
+        atom = meta.get("ATOM")
+        key = (meta.get("RES", ""), meta.get("CHAIN", ""), meta.get("RESSEQ", ""))
+        if atom:
+            residues[key][atom] = xyz
+
+    def _fmt(elem: str, p: np.ndarray, res: tuple[str, str, str], name: str) -> str:
+        r, ch, seq = res
+        return (f"{elem:<3} {p[0]:>11.6f} {p[1]:>11.6f} {p[2]:>11.6f}"
+                f"  # RES={r} CHAIN={ch} RESSEQ={seq} ATOM={name}")
+
+    h_lines: list[str] = []
+    for key, atoms in residues.items():
+        res, _, seq = key
+        cb, ca, sg = atoms.get("CB"), atoms.get("CA"), atoms.get("SG")
+        if cb is not None and ca is not None and sg is not None:
+            for i, h in enumerate(place_two_h(cb, sg, ca), start=1):
+                h_lines.append(_fmt("H", h, key, f"HB{i}"))
+        if ca is not None and cb is not None:
+            for i, h in enumerate(place_three_h(ca, cb), start=1):
+                h_lines.append(_fmt("H", h, key, f"HA{i}"))
+
+    heavy_lines = [ln for ln in atom_lines if ln.strip()]
+    out_lines = [str(len(heavy_lines) + len(h_lines)), comment]
+    out_lines.extend(heavy_lines)
+    out_lines.extend(h_lines)
+    dst.write_text("\n".join(out_lines) + "\n")
+    return len(h_lines)
 
 
 def parse_overrides(spec: str | None) -> dict[int, int]:
@@ -88,6 +212,8 @@ def main() -> None:
     ap.add_argument("--max-fraction", type=float, default=0.5,
                     help="max fraction of a cluster sampled in total (I + II)")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--no-add-h", action="store_true",
+                    help="copy heavy atoms only; skip hydrogen placement")
     ap.add_argument("--dry-run", action="store_true",
                     help="report the selection but copy nothing")
     args = ap.parse_args()
@@ -155,6 +281,7 @@ def main() -> None:
 
     args.out.mkdir(parents=True, exist_ok=True)
     copied = 0
+    total_h = 0
     missing_src: list[str] = []
     for cluster in sorted(selected):
         for sid in selected[cluster]:
@@ -162,10 +289,17 @@ def main() -> None:
             if not src.is_file():
                 missing_src.append(sid)
                 continue
-            shutil.copy2(src, args.out / src.name)
+            dst = args.out / src.name
+            if args.no_add_h:
+                shutil.copy2(src, dst)
+            else:
+                total_h += protonate_xyz(src, dst)
             copied += 1
 
-    print(f"\ncopied {copied} files -> {args.out}")
+    if args.no_add_h:
+        print(f"\ncopied {copied} files (heavy atoms only) -> {args.out}")
+    else:
+        print(f"\ncopied {copied} files (+{total_h} H atoms added) -> {args.out}")
     if missing_src:
         print(f"WARNING: {len(missing_src)} source .xyz files not found in "
               f"{args.aligned_xyz}:")
