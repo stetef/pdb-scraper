@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """P1.11 backbone-drop rule + P1.12 per-atom annotations.
 
-P1.11 (tetef01, 2026-09-16): Cα is ALWAYS kept; ``drop_backbone=True`` drops
+P1.11 (maintainer, 2026-09-16): Cα is ALWAYS kept; ``drop_backbone=True`` drops
 backbone N, C, O, OXT of every STANDARD amino-acid residue, EXCEPT a residue with
 any backbone atom within ``coordination_cutoff`` (default 3.0 Å) of an absorber —
 that residue keeps its ENTIRE backbone. Non-standard residues (ligands, waters,

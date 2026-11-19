@@ -56,7 +56,7 @@ def _residues_keeping_full_backbone(
     """``residue_id`` of every standard amino-acid residue that has ANY backbone
     atom (N/CA/C/O/OXT) within ``coordination_cutoff`` of an absorber-element atom.
 
-    Such residues keep their ENTIRE backbone (tetef01: coordinating backbone atoms
+    Such residues keep their ENTIRE backbone (maintainer: coordinating backbone atoms
     "shouldn't happen, but if they do, include the whole residue"). The absorber
     atoms are every atom whose element matches ``target`` (so a polynuclear crop
     tests against all its absorbers, and the site's own centre is included).

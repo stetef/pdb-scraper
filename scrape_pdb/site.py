@@ -92,7 +92,7 @@ class ExtractConfig:
     drop_backbone: bool = True
     # Distance (Å) within which a residue backbone atom "coordinates" an absorber,
     # so that residue keeps its full backbone under drop_backbone (P1.11; default =
-    # the A41 first-shell window). Orchestrator assumption, flagged for tetef01.
+    # the A41 first-shell window). Orchestrator assumption, flagged for maintainer.
     coordination_cutoff: float = 3.0
     # Add hydrogens via Open Babel. OFF by default: FEFF strips H anyway, and
     # Open Babel places H poorly — the app's DFT block does interactive H
