@@ -23,7 +23,7 @@ output:
 validation:
   coordination_distance_min: 2.0
   coordination_distance_max: 3.2
-  ligand_requirements:  # change for different ligand reqs
+  ligand_requirements:
     - resname: CYS
       atom_names: [SG]
       count: 2
