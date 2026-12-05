@@ -40,6 +40,7 @@ from utils import (
     EQUAL_WEIGHTS, SHELL_WEIGHTS, DISTANCE_WEIGHTS,
     Structure, parse_structure,
     sweep_k, save_outputs, build_cluster_distribution_plots,
+    gather_structures, print_gather_report,
 )
 
 
@@ -48,24 +49,33 @@ from utils import (
 # ---------------------------------------------------------------------------
 
 def piv(s: Structure) -> np.ndarray:
-    """Compute 78-D PIV for one structure."""
-    zn, sv, cb, ca = s.zn, s.s, s.cb, s.ca
-    n = 4
+    """Compute the PIV feature vector for one structure.
+
+    Heavy atoms are labelled by chemistry ('ZN' or '<RESTYPE>_<ATOM>', e.g.
+    'CYS_SG', 'HIS_ND1').  For every unordered pair of labels the pairwise
+    distances are collected and sorted ascending — permutation invariant and,
+    for a fixed composition, of fixed length.  For a pure-Cys(4) site this
+    reproduces the original 78-D, 9-block layout exactly.
+    """
+    atoms = s.typed_atoms()
+    labels = sorted({lbl for lbl, _ in atoms})
+    by_label: dict = {lbl: [c for l2, c in atoms if l2 == lbl] for lbl in labels}
 
     def d(a: np.ndarray, b: np.ndarray) -> float:
         return float(np.linalg.norm(a - b))
 
-    return np.concatenate([
-        np.sort([d(zn, sv[i])  for i in range(n)]),                           # 4
-        np.sort([d(zn, cb[i])  for i in range(n)]),                           # 4
-        np.sort([d(zn, ca[i])  for i in range(n)]),                           # 4
-        np.sort([d(sv[i], sv[j]) for i, j in combinations(range(n), 2)]),     # 6
-        np.sort([d(sv[i], cb[j]) for i, j in product(range(n), repeat=2)]),   # 16
-        np.sort([d(sv[i], ca[j]) for i, j in product(range(n), repeat=2)]),   # 16
-        np.sort([d(cb[i], cb[j]) for i, j in combinations(range(n), 2)]),     # 6
-        np.sort([d(cb[i], ca[j]) for i, j in product(range(n), repeat=2)]),   # 16
-        np.sort([d(ca[i], ca[j]) for i, j in combinations(range(n), 2)]),     # 6
-    ])
+    blocks: list[np.ndarray] = []
+    for i in range(len(labels)):
+        for j in range(i, len(labels)):
+            la, lb = labels[i], labels[j]
+            if la == lb:
+                cs = by_label[la]
+                ds = [d(cs[a], cs[b]) for a, b in combinations(range(len(cs)), 2)]
+            else:
+                ds = [d(ca, cb) for ca in by_label[la] for cb in by_label[lb]]
+            if ds:
+                blocks.append(np.sort(ds))
+    return np.concatenate(blocks)
 
 
 # ---------------------------------------------------------------------------
@@ -79,18 +89,16 @@ def run(
     w_type: dict | str = EQUAL_WEIGHTS,
     allow_reflection: bool = True,
     stats_csv: Path | None = None,
+    glob_pat: str = "*.xyz",
 ) -> dict | None:
     out_dir.mkdir(parents=True, exist_ok=True)
     log = out_dir / "approach3_run.log"
     logging.basicConfig(filename=str(log), level=logging.INFO,
                         format="%(asctime)s %(message)s", filemode="w")
 
-    xyz_files = sorted(xyz_dir.glob("*.xyz"))
-    print(f"Parsing {len(xyz_files)} XYZ files …")
-    structures = [s for p in tqdm.tqdm(xyz_files, desc="parsing", leave=False)
-                  if (s := parse_structure(p)) is not None]
-    n_failed = len(xyz_files) - len(structures)
-    print(f"Parsed {len(structures)}/{len(xyz_files)} ({n_failed} failed)")
+    print(f"Gathering structures from {xyz_dir} …")
+    structures, report = gather_structures(xyz_dir, glob_pat, desc="parsing")
+    print_gather_report(report)
 
     if len(structures) < 4:
         raise SystemExit("Too few structures to cluster.")
@@ -127,17 +135,21 @@ def main() -> int:
     )
     parser.add_argument("--xyz-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--k-min", type=int, default=10)
-    parser.add_argument("--k-max", type=int, default=40)
-    parser.add_argument("--k-step", type=int, default=2)
+    parser.add_argument("--glob", type=str, default="*.xyz",
+                        help="Filename pattern within --xyz-dir (default: *.xyz). "
+                             "For His datasets holding both variants, use "
+                             "'*_Zn-extended.xyz' to avoid loading each structure twice.")
+    parser.add_argument("--k-min", type=int, default=15)
+    parser.add_argument("--k-max", type=int, default=35)
+    parser.add_argument("--k-step", type=int, default=1)
     parser.add_argument("--no-reflection", action="store_true")
     parser.add_argument("--stats-csv", type=Path, default=None,
                         help="Per-structure metadata CSV (id column required) for "
                              "distribution histograms and stats summary.")
     parser.add_argument("--weight-scheme", choices=["equal", "shell", "distance"],
                         default="distance",
-                        help="RMSD atom weighting: equal, shell (S=1, Cb/Ca=0.5), "
-                             "or distance (weight = 1/avg_Zn_distance per atom pair; default).")
+                        help="RMSD atom weighting: equal, shell (coord atom=1, other "
+                             "arm atoms=0.5), or distance (1/avg_Zn_distance per atom; default).")
     args = parser.parse_args()
 
     xyz_dir = args.xyz_dir.expanduser().resolve()
@@ -150,7 +162,8 @@ def main() -> int:
     k_values = list(range(args.k_min, args.k_max + 1, args.k_step))
     run(xyz_dir, out_dir, k_values,
         w_type=_w_map[args.weight_scheme],
-        allow_reflection=not args.no_reflection, stats_csv=stats_csv)
+        allow_reflection=not args.no_reflection, stats_csv=stats_csv,
+        glob_pat=args.glob)
     return 0
 
 

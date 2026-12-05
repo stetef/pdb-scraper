@@ -37,8 +37,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 from utils import (
     EQUAL_WEIGHTS, SHELL_WEIGHTS, DISTANCE_WEIGHTS,
     Structure, parse_structure, write_structure_xyz,
-    weighted_kabsch, _ALL_PERMS, _heavy_perm, _zn_distance_weights,
+    weighted_kabsch, class_preserving_perms, _heavy_perm, _zn_distance_weights,
     cluster_pipeline, sweep_k, save_outputs, build_cluster_distribution_plots,
+    gather_structures, print_gather_report,
 )
 
 try:
@@ -60,16 +61,22 @@ def align_to_reference(
 
     Returns (aligned_structure, best_perm, best_rmsd).
     The winning permutation and rotation are applied; enantiomers are collapsed
-    onto R₀'s handedness when allow_reflection=True.
+    onto R₀'s handedness when allow_reflection=True.  Residue matching preserves
+    class (Cys↔Cys, His↔His); B must share R₀'s composition.
     """
+    if B.composition() != R0.composition():
+        # Should not happen within a single-composition dataset; skip cleanly.
+        return B, list(range(B.n_res())), math.inf
+
     R0_heavy = R0.heavy()
     _static_w = None if w_type == DISTANCE_WEIGHTS else R0.w_vec(w_type)
+    res_types = list(R0.composition())
     best_rmsd = math.inf
-    best_perm = list(range(4))
+    best_perm = list(range(len(res_types)))
     best_R = np.eye(3)
     best_t = np.zeros(3)
 
-    for perm in _ALL_PERMS:
+    for perm in class_preserving_perms(res_types):
         w = _zn_distance_weights(R0, B, perm) if w_type == DISTANCE_WEIGHTS else _static_w
         R, t, rmsd = weighted_kabsch(_heavy_perm(B, perm), R0_heavy, w, allow_reflection)
         if rmsd < best_rmsd:
@@ -77,18 +84,8 @@ def align_to_reference(
             best_perm = perm
             best_R, best_t = R, t
 
-    s_al  = B.s[best_perm]  @ best_R.T + best_t
-    cb_al = B.cb[best_perm] @ best_R.T + best_t
-    ca_al = B.ca[best_perm] @ best_R.T + best_t
-    zn_al = B.zn            @ best_R.T + best_t
-
-    return Structure(
-        id=B.id, zn=zn_al, s=s_al, cb=cb_al, ca=ca_al,
-        resseqs=[B.resseqs[i] for i in best_perm],
-        chains=[B.chains[i] for i in best_perm],
-        res_names=[B.res_names[i] for i in best_perm],
-        zn_resseq=B.zn_resseq, zn_chain=B.zn_chain, zn_res=B.zn_res,
-    ), best_perm, best_rmsd
+    aligned = B.reorder(best_perm).transformed(best_R, best_t)
+    return aligned, best_perm, best_rmsd
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +185,7 @@ def run(
     convergence_tol: float = 0.005,
     max_ref_iter: int = 10,
     stats_csv: Path | None = None,
+    glob_pat: str = "*.xyz",
 ) -> dict | None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -196,13 +194,11 @@ def run(
     logging.basicConfig(filename=str(log), level=logging.INFO,
                         format="%(asctime)s %(message)s", filemode="w")
 
-    # Parse
-    xyz_files = sorted(xyz_dir.glob("*.xyz"))
-    print(f"Parsing {len(xyz_files)} XYZ files …")
-    structures = [s for p in tqdm.tqdm(xyz_files, desc="parsing", leave=False)
-                  if (s := parse_structure(p)) is not None]
-    n_failed = len(xyz_files) - len(structures)
-    print(f"Parsed {len(structures)}/{len(xyz_files)} ({n_failed} failed)")
+    # Parse (reject -extended / .pc / .gzmat, drop off-modal atom counts and
+    # off-composition structures)
+    print(f"Gathering structures from {xyz_dir} …")
+    structures, report = gather_structures(xyz_dir, glob_pat, desc="parsing")
+    print_gather_report(report)
 
     if len(structures) < 4:
         raise SystemExit("Too few structures to cluster.")
@@ -259,9 +255,13 @@ def main() -> int:
     )
     parser.add_argument("--xyz-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--k-min", type=int, default=10)
-    parser.add_argument("--k-max", type=int, default=40)
-    parser.add_argument("--k-step", type=int, default=2)
+    parser.add_argument("--glob", type=str, default="*.xyz",
+                        help="Filename pattern within --xyz-dir (default: *.xyz). "
+                             "For His datasets whose dir holds both variants, use "
+                             "'*_Zn-extended.xyz' to avoid loading each structure twice.")
+    parser.add_argument("--k-min", type=int, default=15)
+    parser.add_argument("--k-max", type=int, default=35)
+    parser.add_argument("--k-step", type=int, default=1)
     parser.add_argument("--no-reflection", action="store_true")
     parser.add_argument("--convergence-tol", type=float, default=0.005)
     parser.add_argument("--max-ref-iter", type=int, default=10)
@@ -270,8 +270,8 @@ def main() -> int:
                              "distribution histograms and stats summary.")
     parser.add_argument("--weight-scheme", choices=["equal", "shell", "distance"],
                         default="distance",
-                        help="RMSD atom weighting: equal, shell (S=1, Cb/Ca=0.5), "
-                             "or distance (weight = 1/avg_Zn_distance per atom pair; default).")
+                        help="RMSD atom weighting: equal, shell (coord atom=1, other "
+                             "arm atoms=0.5), or distance (1/avg_Zn_distance per atom; default).")
     args = parser.parse_args()
 
     xyz_dir = args.xyz_dir.expanduser().resolve()
@@ -287,7 +287,8 @@ def main() -> int:
         allow_reflection=not args.no_reflection,
         convergence_tol=args.convergence_tol,
         max_ref_iter=args.max_ref_iter,
-        stats_csv=stats_csv)
+        stats_csv=stats_csv,
+        glob_pat=args.glob)
     return 0
 
 

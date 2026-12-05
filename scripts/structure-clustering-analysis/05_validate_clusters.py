@@ -726,10 +726,10 @@ def _load_k_sweep(k_sweep_csv: Path) -> list[dict]:
     return rows
 
 
-def _load_structures(xyz_dir: Path) -> tuple[list[Structure], dict[str, Structure]]:
-    xyz_files = sorted(xyz_dir.glob("*.xyz"))
-    structs = [s for p in tqdm.tqdm(xyz_files, desc="loading XYZ", leave=False)
-               if (s := parse_structure(p)) is not None]
+def _load_structures(xyz_dir: Path, glob_pat: str = "*.xyz") -> tuple[list[Structure], dict[str, Structure]]:
+    from utils import gather_structures, print_gather_report
+    structs, report = gather_structures(xyz_dir, glob_pat, desc="loading XYZ")
+    print_gather_report(report)
     by_id = {s.id: s for s in structs}
     return structs, by_id
 
@@ -967,17 +967,15 @@ def pca_to_xyz(
 
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    from utils import structure_like
+    template = structs[0]
+    M = template.n_atoms()
+
     def _vec_to_structure(feat_vec: np.ndarray, sid: str) -> Structure:
         raw = feat_vec * stds + means
-        coords = raw.reshape(13, 3)
-        from utils import Structure as S
-        zn  = coords[0]
-        sv  = coords[1:5]
-        cb  = coords[5:9]
-        ca  = coords[9:13]
-        return S(id=sid, zn=zn, s=sv, cb=cb, ca=ca)
+        return structure_like(template, raw.reshape(M, 3), sid)
 
-    write_structure_xyz(_vec_to_structure(np.zeros(39), "mean"), out_dir / "mean.xyz")
+    write_structure_xyz(_vec_to_structure(np.zeros(M * 3), "mean"), out_dir / "mean.xyz")
 
     for i in range(min(n_pcs, n_comp)):
         pc_vec = pca.components_[i] * np.sqrt(pca.explained_variance_[i])
@@ -997,12 +995,34 @@ def pca_to_xyz(
 # PCA morph GIF (Approach 1 only)
 # ---------------------------------------------------------------------------
 
-_ATOM_COLORS = ["tab:orange"] + ["gold"] * 4 + ["silver"] * 4 + ["steelblue"] * 4
-_ATOM_SIZES  = [300]          + [150]    * 4 + [80]      * 4 + [60]          * 4
-_BONDS = [(0, 1+i) for i in range(4)] + [(1+i, 5+i) for i in range(4)] + [(5+i, 9+i) for i in range(4)]
+# Per-element visual styling — replaces the old fixed 13-atom colour lists so
+# any Cys/His composition renders correctly.
+_ELEM_COLOR      = {"ZN": "tab:orange", "S": "gold", "N": "steelblue", "C": "silver"}
+_ELEM_SIZE       = {"ZN": 300, "S": 150, "N": 150, "C": 70}
+_ELEM_COLOR_HTML = {"ZN": "orange", "S": "gold", "N": "#4f7fb8", "C": "#b8b8b8"}
+_ELEM_SIZE_HTML  = {"ZN": 7, "S": 5, "N": 5, "C": 4}
 
 
-def _draw_structure(ax, coords: np.ndarray, title: str, lims: dict) -> None:
+def _atom_colors_sizes(template) -> tuple:
+    """(colors, sizes) lists (length M) for matplotlib, keyed by element."""
+    meta = template.atom_meta()
+    colors = [_ELEM_COLOR.get(e, "silver") for _, _, e, _ in meta]
+    sizes  = [_ELEM_SIZE.get(e, 70) for _, _, e, _ in meta]
+    return colors, sizes
+
+
+def _html_atom_groups(template) -> list:
+    """[(element, [heavy-idx...], html_color, marker_size), ...] for plotly."""
+    from collections import OrderedDict
+    groups: "OrderedDict[str, list]" = OrderedDict()
+    for i, (_, _, e, _) in enumerate(template.atom_meta()):
+        groups.setdefault(e, []).append(i)
+    return [(e, idxs, _ELEM_COLOR_HTML.get(e, "#b8b8b8"), _ELEM_SIZE_HTML.get(e, 4))
+            for e, idxs in groups.items()]
+
+
+def _draw_structure(ax, coords: np.ndarray, title: str, lims: dict,
+                    bonds: list, colors: list, sizes: list) -> None:
     ax.cla()
     ax.set_xlim(*lims["x"]); ax.set_ylim(*lims["y"]); ax.set_zlim(*lims["z"])
     ax.set_title(title, fontsize=9, pad=4)
@@ -1010,13 +1030,13 @@ def _draw_structure(ax, coords: np.ndarray, title: str, lims: dict) -> None:
     ax.set_ylabel("y (Å)", fontsize=7, labelpad=1)
     ax.set_zlabel("z (Å)", fontsize=7, labelpad=1)
     ax.tick_params(labelsize=6)
-    for a, b in _BONDS:
+    for a, b in bonds:
         ax.plot([coords[a, 0], coords[b, 0]],
                 [coords[a, 1], coords[b, 1]],
                 [coords[a, 2], coords[b, 2]],
                 color="dimgray", linewidth=1.2, alpha=0.7)
     ax.scatter(coords[:, 0], coords[:, 1], coords[:, 2],
-               c=_ATOM_COLORS, s=_ATOM_SIZES,
+               c=colors, s=sizes,
                edgecolors="k", linewidths=0.3, depthshade=True, zorder=5)
 
 
@@ -1038,7 +1058,9 @@ def plot_pc_morph_gif(
         print("plot_pc_morph_gif: mpl_toolkits not available, skipping.")
         return
 
+    from utils import structure_bonds
     pc_data: list[tuple[int, np.ndarray, np.ndarray]] = []
+    template = None
     for i in range(1, 10):
         minus_p = pca_xyz_dir / f"pc{i}_minus.xyz"
         plus_p  = pca_xyz_dir / f"pc{i}_plus.xyz"
@@ -1047,11 +1069,16 @@ def plot_pc_morph_gif(
         m = parse_structure(minus_p)
         p = parse_structure(plus_p)
         if m is not None and p is not None:
+            if template is None:
+                template = m
             pc_data.append((i, m.heavy(), p.heavy()))
 
     if not pc_data:
         print("plot_pc_morph_gif: no PC files found.")
         return
+
+    bonds = structure_bonds(template)
+    colors, sizes = _atom_colors_sizes(template)
 
     n_pcs = len(pc_data)
     all_coords = np.vstack([c for _, mn, pl in pc_data for c in [mn, pl]])
@@ -1077,7 +1104,8 @@ def plot_pc_morph_gif(
             coords = (1.0 - t) * minus + t * plus
             var_str = f" ({explained[pc_i-1]*100:.1f}%)" if explained is not None and pc_i - 1 < len(explained) else ""
             label = "−" if t < 0.5 else "+"
-            _draw_structure(axes[j], coords, f"PC{pc_i}{var_str}  {label}", lims)
+            _draw_structure(axes[j], coords, f"PC{pc_i}{var_str}  {label}", lims,
+                            bonds, colors, sizes)
             axes[j].view_init(elev=elev, azim=azim)
         return []
 
@@ -1110,11 +1138,14 @@ def plot_pc_arrows_html(
         print("plot_pc_arrows_html: plotly or sklearn not available, skipping.")
         return
 
+    from utils import structure_bonds
     structs = [s for p in sorted(aligned_xyz_dir.glob("*.xyz"))
                if (s := parse_structure(p)) is not None]
     if not structs:
         return
 
+    template = structs[0]
+    M = template.n_atoms()
     X      = np.array([s.heavy().ravel() for s in structs])
     means  = X.mean(0)
     stds   = np.maximum(X.std(0), var_floor)
@@ -1126,19 +1157,20 @@ def plot_pc_arrows_html(
     pca    = PCA(n_components=n_comp).fit(Xs)
 
     n_pcs       = min(n_pcs, n_comp)
-    mean_coords = means.reshape(13, 3)
+    mean_coords = means.reshape(M, 3)
     max_var     = pca.explained_variance_ratio_[0]
 
     pc_vecs: list[np.ndarray] = []
     for i in range(n_pcs):
-        raw      = (pca.components_[i] * stds).reshape(13, 3)
+        raw      = (pca.components_[i] * stds).reshape(M, 3)
         var_pct  = pca.explained_variance_ratio_[i] / max_var
         pc_vecs.append(raw / np.linalg.norm(raw) * base_scale * var_pct)
 
+    bonds = structure_bonds(template)
     traces: list[go.BaseTraceType] = []
 
     bx, by, bz = [], [], []
-    for a, b in _BONDS:
+    for a, b in bonds:
         bx += [mean_coords[a, 0], mean_coords[b, 0], None]
         by += [mean_coords[a, 1], mean_coords[b, 1], None]
         bz += [mean_coords[a, 2], mean_coords[b, 2], None]
@@ -1148,13 +1180,7 @@ def plot_pc_arrows_html(
         name="bonds", showlegend=False, hoverinfo="skip",
     ))
 
-    atom_groups = [
-        ("Zn",  [0],        "orange",     12),
-        ("S",   [1,2,3,4],  "gold",        8),
-        ("Cβ",  [5,6,7,8],  "#b0b0b0",     6),
-        ("Cα",  [9,10,11,12], "steelblue", 6),
-    ]
-    for label, idxs, color, size in atom_groups:
+    for label, idxs, color, size in _html_atom_groups(template):
         pts = mean_coords[idxs]
         traces.append(go.Scatter3d(
             x=pts[:, 0], y=pts[:, 1], z=pts[:, 2],
@@ -1170,7 +1196,7 @@ def plot_pc_arrows_html(
             disp = sign * pc_v
             tips = mean_coords + disp
             sx, sy, sz = [], [], []
-            for j in range(13):
+            for j in range(M):
                 sx += [mean_coords[j, 0], tips[j, 0], None]
                 sy += [mean_coords[j, 1], tips[j, 1], None]
                 sz += [mean_coords[j, 2], tips[j, 2], None]
@@ -1221,15 +1247,15 @@ def plot_atom_cloud_html(
     if labels_csv is not None and labels_csv.is_file():
         labels = _load_labels(labels_csv)
 
+    from utils import structure_bonds
+    template = structs[0]
     all_coords = np.stack([s.heavy() for s in structs])
     mean_coords = all_coords.mean(0)
 
-    atom_groups = [
-        ("Zn",  [0],          "orange",    7, 0.85),
-        ("S",   [1, 2, 3, 4], "gold",      5, 0.55),
-        ("Cβ",  [5, 6, 7, 8], "#b8b8b8",   4, 0.45),
-        ("Cα",  [9,10,11,12], "steelblue", 4, 0.45),
-    ]
+    # Element groups → (label, idxs, color, marker size, opacity)
+    _opacity = {"ZN": 0.85, "S": 0.55, "N": 0.55, "C": 0.45}
+    atom_groups = [(e, idxs, color, size, _opacity.get(e, 0.45))
+                   for e, idxs, color, size in _html_atom_groups(template)]
 
     traces: list = []
     for atom_label, idxs, color, size, opacity in atom_groups:
@@ -1252,7 +1278,7 @@ def plot_atom_cloud_html(
         ))
 
     bx, by, bz = [], [], []
-    for a, b in _BONDS:
+    for a, b in structure_bonds(template):
         bx += [mean_coords[a, 0], mean_coords[b, 0], None]
         by += [mean_coords[a, 1], mean_coords[b, 1], None]
         bz += [mean_coords[a, 2], mean_coords[b, 2], None]
@@ -1305,6 +1331,8 @@ def plot_atom_cloud_by_cluster_html(
     if labels_csv is not None and labels_csv.is_file():
         labels = _load_labels(labels_csv)
 
+    from utils import structure_bonds
+    template = structs[0]
     all_coords = np.stack([s.heavy() for s in structs])
     mean_coords = all_coords.mean(0)
 
@@ -1315,13 +1343,8 @@ def plot_atom_cloud_by_cluster_html(
         "#aec7e8", "#ffbb78", "#98df8a", "#ff9896", "#c5b0d5",
     ]
 
-    # atom name, indices into heavy() array, marker size
-    atom_meta = [
-        ("Zn",  [0],           7),
-        ("S",   [1, 2, 3, 4],  5),
-        ("Cβ",  [5, 6, 7, 8],  4),
-        ("Cα",  [9,10,11,12],  4),
-    ]
+    # (element label, indices into heavy(), marker size), derived from composition
+    atom_meta = [(e, idxs, size) for e, idxs, _c, size in _html_atom_groups(template)]
 
     unique_clusters = sorted(set(labels.get(s.id, -1) for s in structs))
     cluster_color = {c: _PALETTE[i % len(_PALETTE)] for i, c in enumerate(unique_clusters)}
@@ -1351,7 +1374,7 @@ def plot_atom_cloud_by_cluster_html(
         ))
 
     bx, by, bz = [], [], []
-    for a, b in _BONDS:
+    for a, b in structure_bonds(template):
         bx += [mean_coords[a, 0], mean_coords[b, 0], None]
         by += [mean_coords[a, 1], mean_coords[b, 1], None]
         bz += [mean_coords[a, 2], mean_coords[b, 2], None]
@@ -1639,14 +1662,17 @@ def main() -> int:
 
     parser.add_argument("--xyz-dir", type=Path,
                         help="XYZ dir for RMSD computation (aligned_xyz for approach 1).")
+    parser.add_argument("--glob", type=str, default="*.xyz",
+                        help="Filename pattern within --xyz-dir (default: *.xyz). "
+                             "Use '*_Zn-extended.xyz' for raw His dirs holding both variants.")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--approach1", action="store_true",
                         help="Enable PCA→XYZ reconstruction (requires --xyz-dir with aligned coords).")
     parser.add_argument("--no-reflection", action="store_true")
     parser.add_argument("--weight-scheme", choices=["equal", "shell", "distance"],
                         default="distance",
-                        help="RMSD atom weighting: equal, shell (S=1, Cb/Ca=0.5), "
-                             "or distance (weight = 1/avg_Zn_distance per atom pair; default).")
+                        help="RMSD atom weighting: equal, shell (coord atom=1, other "
+                             "arm atoms=0.5), or distance (1/avg_Zn_distance per atom; default).")
 
     # HTML report options
     parser.add_argument("--clustering-dir", type=Path, default=None,
@@ -1726,7 +1752,7 @@ def main() -> int:
             raise SystemExit(f"--xyz-dir not found: {xyz_dir}")
 
         print("Loading structures for RMSD computation …")
-        structs, by_id = _load_structures(xyz_dir)
+        structs, by_id = _load_structures(xyz_dir, args.glob)
 
         print("Rendering atom cloud …")
         plot_atom_cloud_html(structs, out_dir, labels_csv=labels_csv,

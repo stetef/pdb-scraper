@@ -1,5 +1,27 @@
 #!/usr/bin/env python3
-"""Annotate XYZ CA atoms with HELIX/SHEET/LOOP secondary structure from a PDB."""
+"""Annotate XYZ CA atoms with HELIX/SHEET/LOOP secondary structure from a PDB.
+
+Pipeline step 00b (runs before 00a compute_structure_stats).  Each CA atom's
+comment gains a ``SEC=LOOP|HELIX|SHEET`` tag, read from the HELIX/SHEET records
+of the matching ``<pdbid>.pdb``.  Downstream, 00a_compute_structure_stats.py
+reads these tags to build the per-structure ``family`` string, which the
+validation/clustering plots then group and label by.
+
+The edit is in place and idempotent (any existing SEC= tag is replaced), so the
+step is safe to re-run.  If a PDB cannot be found, its CA atoms are tagged
+``SEC=XXXX`` (rendered as ``?`` in the family string) and a warning is emitted.
+
+Usage
+-----
+  # Annotate a directory of XYZ files, resolving PDBs from an explicit dir:
+  uv run python scripts/structure-clustering-analysis/00b_annotate_secstruct.py \\
+      data/large-cys-his-datasets/3cys1his-large/output/xyz_files \\
+      --pdb-dir data/large-cys-his-datasets/3cys1his-large/results/validated_structures
+
+  # Or rely on auto-resolution (<xyz-base>/results/validated_structures/<pdbid>.pdb):
+  uv run python scripts/structure-clustering-analysis/00b_annotate_secstruct.py \\
+      data/large-cys-his-datasets/3cys1his-large/output/xyz_files
+"""
 
 from __future__ import annotations
 
@@ -89,18 +111,20 @@ def _update_comment_with_secstruct(comment: str, secstruct: str) -> str:
     return " ".join(tokens).strip()
 
 
-def _resolve_pdb_for_xyz(xyz_path: Path) -> Path:
+def _resolve_pdb_for_xyz(xyz_path: Path, pdb_dir: Path | None = None) -> Path:
     pdb_id = xyz_path.stem.split("_", 1)[0]
+    if pdb_dir is not None:
+        return pdb_dir / f"{pdb_id}.pdb"
     base_dir = xyz_path.parents[2]
     return base_dir / "results" / "validated_structures" / f"{pdb_id}.pdb"
 
 
-def annotate_xyz_with_secstruct(xyz_path: Path) -> bool:
+def annotate_xyz_with_secstruct(xyz_path: Path, pdb_dir: Path | None = None) -> bool:
     if not xyz_path.exists():
         raise SystemExit(f"XYZ file not found: {xyz_path}")
 
 
-    pdb_path = _resolve_pdb_for_xyz(xyz_path)
+    pdb_path = _resolve_pdb_for_xyz(xyz_path, pdb_dir)
     lines = xyz_path.read_text(encoding="utf-8").splitlines()
     if len(lines) < 3:
         raise SystemExit(f"XYZ file too short: {xyz_path}")
@@ -175,21 +199,37 @@ def main() -> None:
         type=Path,
         help="Path to an input .xyz file or a directory containing .xyz files",
     )
+    parser.add_argument(
+        "--pdb-dir",
+        type=Path,
+        default=None,
+        help="Directory of <pdbid>.pdb files to read HELIX/SHEET records from. "
+             "If omitted, each PDB is resolved to "
+             "<xyz-base>/results/validated_structures/<pdbid>.pdb.",
+    )
+    parser.add_argument(
+        "--glob",
+        type=str,
+        default="*.xyz",
+        help="Filename pattern when PATH is a directory (default: *.xyz).",
+    )
     args = parser.parse_args()
+
+    pdb_dir = args.pdb_dir.expanduser().resolve() if args.pdb_dir else None
 
     target = args.path
     if target.is_dir():
-        xyz_files = sorted(target.glob("*.xyz"))
+        xyz_files = sorted(target.glob(args.glob))
         if not xyz_files:
-            raise SystemExit(f"No .xyz files found in {target}")
+            raise SystemExit(f"No files matching {args.glob!r} found in {target}")
         failures = 0
         for xyz_path in xyz_files:
-            if not annotate_xyz_with_secstruct(xyz_path):
+            if not annotate_xyz_with_secstruct(xyz_path, pdb_dir):
                 failures += 1
         if failures:
             raise SystemExit(1)
     else:
-        ok = annotate_xyz_with_secstruct(target)
+        ok = annotate_xyz_with_secstruct(target, pdb_dir)
         if not ok:
             raise SystemExit(1)
 

@@ -1,14 +1,23 @@
-"""Shared utilities for Zn(Cys)₄ featurization and clustering.
+"""Shared utilities for Zn(Cys/His)₄ featurization and clustering.
 
 Implements the data model, parsing, Kabsch superposition, matching-minimized
 structural RMSD, and the clustering/evaluation pipeline shared across all three
 featurization approaches (scripts 02–04).
 
+The data model is composition-generic: a Zn site is the metal plus an ordered
+list of coordinating residues (Cys and/or His), each keeping its own heavy-atom
+arm.  Residue matching uses two classes — Cys and His — so Cys never maps onto
+His, while His-ND1 and His-NE2 are matchable (their geometric difference shows
+up as RMSD).  A pure-Cys dataset reduces exactly to the original 4×(S,Cβ,Cα)
+behaviour.
+
 Public API
 ----------
-Structure, EQUAL_WEIGHTS, SHELL_WEIGHTS, DISTANCE_WEIGHTS
+Residue, Structure, structure_like, structure_bonds
+EQUAL_WEIGHTS, SHELL_WEIGHTS, DISTANCE_WEIGHTS, ARM_ATOMS, ELEMENT_OF
 parse_structure(path) -> Structure | None
 weighted_kabsch(P, Q, w, allow_reflection) -> (R, t, rmsd)
+class_preserving_perms(res_types) -> list[list[int]]
 structural_rmsd(A, B, w_type, allow_reflection) -> (rmsd, best_perm, (R, t))
 cluster_pipeline(X, k, ...) -> (labels, centroids_pca, pca, (means, stds))
 evaluate_clustering(structures, labels, X_pca, centroids, w_type) -> dict  # returns intra/inter/ratio/ch_score
@@ -22,6 +31,7 @@ from __future__ import annotations
 
 import csv
 import math
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import combinations, permutations, product
 from pathlib import Path
@@ -49,57 +59,234 @@ import tqdm
 # Constants
 # ---------------------------------------------------------------------------
 
-EQUAL_WEIGHTS: dict[str, float] = {"Zn": 1.0, "S": 1.0, "Cb": 1.0, "Ca": 1.0}
-SHELL_WEIGHTS: dict[str, float] = {"Zn": 1.0, "S": 1.0, "Cb": 0.5, "Ca": 0.5}
+# Static weight presets.  Keyed by atom *role*, not atom name, so they apply to
+# any coordinating-residue chemistry:
+#   "Zn"    — the central metal
+#   "coord" — the atom that ligates Zn (SG for Cys; ND1/NE2 for His)
+#   "other" — every other heavy atom in the residue arm
+EQUAL_WEIGHTS: dict[str, float] = {"Zn": 1.0, "coord": 1.0, "other": 1.0}
+SHELL_WEIGHTS: dict[str, float] = {"Zn": 1.0, "coord": 1.0, "other": 0.5}
 # Sentinel: weights = 1 / avg_distance_from_Zn per atom pair; Zn itself gets 1.
 DISTANCE_WEIGHTS: str = "distance"
+
+# ---------------------------------------------------------------------------
+# Coordinating-residue chemistry
+# ---------------------------------------------------------------------------
+# Heavy-atom "arm" retained for each coordinating residue type, in a fixed
+# canonical order.  This order defines the per-residue feature layout and is
+# reused everywhere (RMSD, XYZ output, reconstruction).
+#
+# Cys arm = (SG, CB, CA) — coordinating S plus the two backbone-side anchors.
+# His arm = the full imidazole ring (CG, ND1, CD2, CE1, NE2) plus (CB, CA).
+# Including the whole ring means a His coordinating via ND1 and one via NE2 use
+# the *same* atom set, so they can always be aligned (their geometric
+# difference surfaces as RMSD rather than an impossible match).
+ARM_ATOMS: dict[str, list[str]] = {
+    "CYS": ["SG", "CB", "CA"],
+    "HIS": ["CG", "ND1", "CD2", "CE1", "NE2", "CB", "CA"],
+}
+
+# Candidate Zn-ligating atoms per residue type.  The actual coordinating atom
+# for a given residue is whichever candidate is closest to Zn.
+COORD_CANDIDATES: dict[str, list[str]] = {
+    "CYS": ["SG"],
+    "HIS": ["ND1", "NE2"],
+}
+
+# Coordinating water is tolerated (ignored) rather than disqualifying a site.
+WATER_RES: set = {"HOH", "WAT", "H2O", "DOD", "SOL", "TIP3"}
+
+# Element symbol for the XYZ element column, keyed by heavy-atom name.
+ELEMENT_OF: dict[str, str] = {
+    "SG": "S", "ND1": "N", "NE2": "N",
+    "CG": "C", "CD2": "C", "CE1": "C", "CB": "C", "CA": "C",
+}
+
+# Intra-residue bonds (by atom name) used only for visualisation/reconstruction.
+BOND_TEMPLATE: dict[str, list[tuple[str, str]]] = {
+    "CYS": [("CA", "CB"), ("CB", "SG")],
+    "HIS": [("CA", "CB"), ("CB", "CG"), ("CG", "ND1"), ("ND1", "CE1"),
+            ("CE1", "NE2"), ("NE2", "CD2"), ("CD2", "CG")],
+}
+
+# Matching classes: His coordinating via ND1 or NE2 are the SAME class ("HIS")
+# so a single global reference always exists.  Cys and His never interchange.
+def res_class(res_type: str) -> str:
+    """Return the matching class for a residue type."""
+    return "HIS" if res_type == "HIS" else "CYS"
 
 # ---------------------------------------------------------------------------
 # Data model
 # ---------------------------------------------------------------------------
 
 @dataclass
+class Residue:
+    """One coordinating residue and its retained heavy-atom arm."""
+    res_type: str                       # "CYS" | "HIS"
+    coord_atom: str                     # atom name ligating Zn (SG / ND1 / NE2)
+    coords: dict                        # atom_name -> np.ndarray(3,); the full arm
+    resseq: int = 0
+    chain: str = "A"
+    res_name: str = "CYS"
+
+    @property
+    def cls(self) -> str:
+        """Matching class (His-ND1 and His-NE2 collapse to 'HIS')."""
+        return res_class(self.res_type)
+
+    def arm_names(self) -> list:
+        return ARM_ATOMS[self.res_type]
+
+    def arm(self) -> np.ndarray:
+        """(n_atoms, 3) arm coordinates in canonical ARM_ATOMS order."""
+        return np.array([self.coords[a] for a in ARM_ATOMS[self.res_type]])
+
+    def transformed(self, R: np.ndarray, t: np.ndarray) -> "Residue":
+        return Residue(self.res_type, self.coord_atom,
+                       {a: (v @ R.T + t) for a, v in self.coords.items()},
+                       self.resseq, self.chain, self.res_name)
+
+
+@dataclass
 class Structure:
+    """A Zn site: the metal plus an ordered list of coordinating residues.
+
+    Residues are held in a canonical slot order (Cys before His, then by
+    RESSEQ) that is identical for every structure of the same composition, so
+    slot i always refers to the same class across the dataset.
+    """
     id: str
-    zn: np.ndarray   # (3,)
-    s:  np.ndarray   # (4, 3) — residue-indexed
-    cb: np.ndarray   # (4, 3) — aligned with s
-    ca: np.ndarray   # (4, 3) — aligned with s
-    # Per-residue metadata (original PDB values, preserved through alignment).
-    resseqs:   list = field(default_factory=lambda: [1, 2, 3, 4])
-    chains:    list = field(default_factory=lambda: ["A", "A", "A", "A"])
-    res_names: list = field(default_factory=lambda: ["CYS", "CYS", "CYS", "CYS"])
-    # ZN metadata
+    zn: np.ndarray                      # (3,)
+    residues: list = field(default_factory=list)   # list[Residue]
     zn_resseq: int = 0
     zn_chain:  str = "A"
     zn_res:    str = "ZN"
+    # Heavy-atom count of the coordinating residues only (by RESSEQ) + Zn, taken
+    # from the source file.  Excludes waters / co-ligands / other residues, so
+    # the modal-count filter measures the actual coordination, not pocket
+    # contents.  Equals n_atoms() when the file holds only the arm atoms.
+    coord_heavy_count: int = 0
+    # Names of any COORD=TRUE residue that is neither Cys/His nor water (e.g.
+    # GLU, SO4, IMP).  Non-empty ⇒ a mixed-ligand site, not a clean Cys/His
+    # coordination — such structures are dropped by gather_structures.
+    extra_coord_ligands: list = field(default_factory=list)
+
+    def n_res(self) -> int:
+        return len(self.residues)
+
+    def composition(self) -> tuple:
+        """Class signature, e.g. ('CYS','CYS','HIS','HIS')."""
+        return tuple(r.cls for r in self.residues)
 
     def heavy(self) -> np.ndarray:
-        """(13, 3) fixed layout [Zn | S0..3 | Cb0..3 | Ca0..3]."""
-        return np.vstack([self.zn[None], self.s, self.cb, self.ca])
+        """(M, 3): Zn followed by each residue's arm, in slot order."""
+        return np.vstack([self.zn[None]] + [r.arm() for r in self.residues])
+
+    def n_atoms(self) -> int:
+        return 1 + sum(len(r.arm_names()) for r in self.residues)
+
+    def atom_meta(self) -> list:
+        """Per heavy-atom (res_idx | -1 for Zn, atom_name, element, is_coord)."""
+        meta = [(-1, "ZN", "ZN", False)]
+        for i, r in enumerate(self.residues):
+            for a in r.arm_names():
+                meta.append((i, a, ELEMENT_OF[a], a == r.coord_atom))
+        return meta
+
+    def typed_atoms(self) -> list:
+        """(label, xyz) for every heavy atom; label = 'ZN' or '<TYPE>_<ATOM>'.
+
+        Used by PIV: labels group chemically-identical atoms so sorting within a
+        label-pair block stays permutation invariant and consistent per
+        composition.
+        """
+        out = [("ZN", self.zn)]
+        for r in self.residues:
+            for a in r.arm_names():
+                out.append((f"{r.res_type}_{a}", r.coords[a]))
+        return out
 
     def w_vec(self, w_type: dict) -> np.ndarray:
-        """(13,) weight vector from {Zn, S, Cb, Ca} dict."""
-        return np.array(
-            [w_type["Zn"]] + [w_type["S"]] * 4 + [w_type["Cb"]] * 4 + [w_type["Ca"]] * 4,
-            dtype=float,
-        )
+        """(M,) static weight vector for the equal/shell schemes."""
+        w = [w_type["Zn"]]
+        for r in self.residues:
+            for a in r.arm_names():
+                w.append(w_type["coord"] if a == r.coord_atom else w_type["other"])
+        return np.array(w, dtype=float)
+
+    def reorder(self, perm: list) -> "Structure":
+        """Return a copy with residues reordered: new slot i = old perm[i]."""
+        return Structure(self.id, self.zn,
+                         [self.residues[perm[i]] for i in range(len(perm))],
+                         self.zn_resseq, self.zn_chain, self.zn_res)
+
+    def transformed(self, R: np.ndarray, t: np.ndarray) -> "Structure":
+        return Structure(self.id, self.zn @ R.T + t,
+                         [r.transformed(R, t) for r in self.residues],
+                         self.zn_resseq, self.zn_chain, self.zn_res)
+
+
+def structure_like(template: "Structure", heavy_coords: np.ndarray,
+                   sid: str) -> "Structure":
+    """Rebuild a Structure from a flat (M,3) heavy-atom array using template's
+    residue layout (types, atom names, metadata).  Used for PCA→XYZ reconstruction.
+    """
+    zn = heavy_coords[0]
+    residues: list = []
+    idx = 1
+    for r in template.residues:
+        names = r.arm_names()
+        coords = {a: heavy_coords[idx + k] for k, a in enumerate(names)}
+        idx += len(names)
+        residues.append(Residue(r.res_type, r.coord_atom, coords,
+                                r.resseq, r.chain, r.res_name))
+    return Structure(sid, zn, residues,
+                     template.zn_resseq, template.zn_chain, template.zn_res)
+
+
+def structure_bonds(s: "Structure") -> list:
+    """List of (i, j) index pairs into heavy() for drawing bonds.
+
+    Includes Zn→coordinating-atom for each residue plus intra-arm bonds from
+    BOND_TEMPLATE.
+    """
+    # Map (res_idx, atom_name) -> flat heavy() index.
+    pos: dict = {}
+    idx = 1
+    for ri, r in enumerate(s.residues):
+        for a in r.arm_names():
+            pos[(ri, a)] = idx
+            idx += 1
+    bonds: list = []
+    for ri, r in enumerate(s.residues):
+        bonds.append((0, pos[(ri, r.coord_atom)]))          # Zn → ligand
+        for a, b in BOND_TEMPLATE[r.res_type]:
+            if (ri, a) in pos and (ri, b) in pos:
+                bonds.append((pos[(ri, a)], pos[(ri, b)]))
+    return bonds
 
 # ---------------------------------------------------------------------------
 # Parsing
 # ---------------------------------------------------------------------------
 
-def _parse_atom_tag(comment: str) -> Optional[str]:
-    """Return normalised heavy-atom type from 'ATOM=...' EOL tag."""
+def _parse_atom_name(comment: str) -> Optional[str]:
+    """Return the raw heavy-atom name from the 'ATOM=...' EOL tag (upper-cased).
+
+    Bare 'S' is normalised to 'SG' so both spellings map to the Cys sulfur.
+    """
     for part in comment.split():
         if part.startswith("ATOM="):
             tag = part[5:].strip().upper()
-            if tag == "ZN":   return "ZN"
-            if tag in ("SG", "S"):  return "S"
-            if tag == "CB":   return "CB"
-            if tag == "CA":   return "CA"
-            return None   # H or unknown
+            return "SG" if tag == "S" else tag
     return None
+
+
+def _parse_coord_flag(comment: str) -> bool:
+    """True if the atom carries COORD=TRUE (marks a coordinating residue)."""
+    for part in comment.split():
+        if part.startswith("COORD="):
+            return part[6:].strip().upper() == "TRUE"
+    return False
 
 
 def _parse_resseq(comment: str) -> Optional[int]:
@@ -127,7 +314,16 @@ def _parse_res(comment: str) -> str:
 
 
 def parse_structure(path: Path) -> Optional[Structure]:
-    """Parse XYZ file with ATOM= EOL tags.  Returns None on failure."""
+    """Parse an XYZ file with ATOM= EOL tags into a Structure.  None on failure.
+
+    Selects the coordinating residues (Cys/His), keeps each one's canonical arm
+    (see ARM_ATOMS), and picks its Zn-ligating atom as the closest candidate.
+
+    Works for two input flavours:
+      * cleaned XYZ (only the coordinating heavy atoms present, no COORD tags)
+      * extended XYZ (whole pocket; coordinating residues flagged COORD=TRUE)
+    When any COORD=TRUE flags are present, only flagged residues are kept.
+    """
     try:
         lines = path.read_text().splitlines()
     except OSError:
@@ -137,8 +333,8 @@ def parse_structure(path: Path) -> Optional[Structure]:
 
     zn_coords: list[np.ndarray] = []
     zn_comments: list[str] = []
+    # (chain, resseq) -> {"_RES": str, "_COORD": bool, atom_name: xyz}
     residues: dict[tuple[str, int], dict] = {}
-    orphan: dict[str, list] = {"S": [], "CB": [], "CA": []}
 
     for line in lines[2:]:
         line = line.strip()
@@ -148,111 +344,117 @@ def parse_structure(path: Path) -> Optional[Structure]:
         coords_part = halves[0].split()
         comment = halves[1] if len(halves) > 1 else ""
 
-        atom_type = _parse_atom_tag(comment)
-        if atom_type is None:
+        atom_name = _parse_atom_name(comment)
+        if atom_name is None or len(coords_part) < 4:
             continue
-        if len(coords_part) < 4:
-            continue
-
         try:
             xyz = np.array([float(coords_part[1]), float(coords_part[2]), float(coords_part[3])])
         except ValueError:
             continue
 
-        if atom_type == "ZN":
+        if atom_name == "ZN":
             zn_coords.append(xyz)
             zn_comments.append(comment)
             continue
 
         resseq = _parse_resseq(comment)
-        if resseq is not None:
-            chain = _parse_chain(comment)
-            res_name = _parse_res(comment)
-            entry = residues.setdefault((chain, resseq), {})
-            entry[atom_type] = xyz
-            if "_RES" not in entry:
-                entry["_RES"] = res_name or "CYS"
-        else:
-            orphan[atom_type].append(xyz)
+        if resseq is None:
+            continue
+        key = (_parse_chain(comment), resseq)
+        entry = residues.setdefault(key, {"_RES": _parse_res(comment) or "", "_COORD": False})
+        entry[atom_name] = xyz
+        if _parse_coord_flag(comment):
+            entry["_COORD"] = True
 
     if len(zn_coords) != 1:
         return None
     zn = zn_coords[0]
     zn_comment = zn_comments[0]
 
-    # Build complete (S, CB, CA) triples, prefer RESSEQ grouping
-    complete: list[tuple[int, dict]] = [
-        (k, v) for k, v in residues.items()
-        if "S" in v and "CB" in v and "CA" in v
-    ]
+    any_coord_flag = any(v["_COORD"] for v in residues.values())
 
-    # Fallback: nearest-neighbour grouping for orphan atoms
-    if len(complete) < 4 and len(orphan["S"]) == 4 == len(orphan["CB"]) == len(orphan["CA"]):
-        sl, cbl, cal = orphan["S"], orphan["CB"], orphan["CA"]
-        used_cb: set[int] = set()
-        groups = []
-        for sv in sl:
-            cb_idx = min((j for j in range(4) if j not in used_cb),
-                         key=lambda j: np.linalg.norm(sv - cbl[j]))
-            used_cb.add(cb_idx)
-            ca_idx = min(range(4), key=lambda j: np.linalg.norm(cbl[cb_idx] - cal[j]))
-            groups.append({"S": sv, "CB": cbl[cb_idx], "CA": cal[ca_idx]})
-        complete = list(enumerate(groups))
+    built: list[Residue] = []
+    for (chain, resseq), v in residues.items():
+        res_name = (v.get("_RES") or "").upper()
+        rtype = res_name if res_name in ARM_ATOMS else None
+        if rtype is None:
+            continue
+        if any_coord_flag and not v["_COORD"]:
+            continue
+        arm = ARM_ATOMS[rtype]
+        if not all(a in v for a in arm):
+            continue
+        coords = {a: v[a] for a in arm}
+        cand = [a for a in COORD_CANDIDATES[rtype] if a in coords]
+        if not cand:
+            continue
+        coord_atom = min(cand, key=lambda a: float(np.linalg.norm(coords[a] - zn)))
+        built.append(Residue(rtype, coord_atom, coords, resseq, chain, res_name))
 
-    if len(complete) != 4:
+    if len(built) < 2:
         return None
 
-    complete.sort(key=lambda x: x[0])
-    s  = np.array([v["S"]  for _, v in complete])
-    cb = np.array([v["CB"] for _, v in complete])
-    ca = np.array([v["CA"] for _, v in complete])
+    # Canonical slot order: Cys before His, then by RESSEQ, then chain.
+    # Deterministic and identical for every structure of the same composition.
+    _rank = {"CYS": 0, "HIS": 1}
+    built.sort(key=lambda r: (_rank[r.res_type], r.resseq, r.chain))
 
-    resseqs   = [k[1] for k, _ in complete]
-    chains    = [k[0] for k, _ in complete]
-    res_names = [v.get("_RES", "CYS") for _, v in complete]
+    # Heavy-atom count of the coordinating residues (by RESSEQ) + Zn — counts
+    # every heavy atom listed for those residues, but nothing from waters or
+    # co-ligands (SO4, GLU, …) that happen to fall inside the cluster cutoff.
+    # Count heavy atoms only: hydrogen ATOM tags (H, HA, HB2, HD1, …) all start
+    # with H/D, and no Cys/His heavy atom name does, so a prefix test is safe.
+    coord_heavy_count = 1  # Zn
+    for r in built:
+        v = residues[(r.chain, r.resseq)]
+        coord_heavy_count += sum(1 for k in v
+                                 if not k.startswith(("_", "H", "D")))
 
-    zn_resseq_val = _parse_resseq(zn_comment) or 0
-    zn_chain_val  = _parse_chain(zn_comment) or "A"
-    zn_res_val    = _parse_res(zn_comment) or "ZN"
+    # Disqualifying coordinating ligands: any COORD=TRUE residue that is neither
+    # Cys/His nor water.  These make the site a mixed-ligand coordination, not a
+    # clean Cys/His set, so it should be rejected (waters are tolerated).
+    extra_coord_ligands = sorted({
+        rn for v in residues.values()
+        if v.get("_COORD") and (rn := (v.get("_RES") or "").upper())
+        and rn not in ARM_ATOMS and rn not in WATER_RES
+    })
 
     return Structure(
-        id=path.stem, zn=zn, s=s, cb=cb, ca=ca,
-        resseqs=resseqs, chains=chains, res_names=res_names,
-        zn_resseq=zn_resseq_val, zn_chain=zn_chain_val, zn_res=zn_res_val,
+        id=path.stem, zn=zn, residues=built,
+        zn_resseq=_parse_resseq(zn_comment) or 0,
+        zn_chain=_parse_chain(zn_comment) or "A",
+        zn_res=_parse_res(zn_comment) or "ZN",
+        coord_heavy_count=coord_heavy_count,
+        extra_coord_ligands=extra_coord_ligands,
     )
 
 
 def write_structure_xyz(structure: Structure, path: Path) -> None:
-    """Write 13-atom heavy-atom XYZ preserving original RES/CHAIN/RESSEQ metadata."""
+    """Write a heavy-atom XYZ preserving RES/CHAIN/RESSEQ metadata.
+
+    Atom count and element symbols follow the structure's composition, so the
+    output re-parses back into an equivalent Structure.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
+    coords = structure.heavy()
+    meta = structure.atom_meta()
     with path.open("w", encoding="utf-8") as fh:
-        fh.write("13\n")
+        fh.write(f"{len(coords)}\n")
         fh.write(f"id={structure.id}\n")
-        zn = structure.zn
-        fh.write(
-            f"ZN  {zn[0]:.6f}  {zn[1]:.6f}  {zn[2]:.6f}"
-            f"  # RES={structure.zn_res} CHAIN={structure.zn_chain}"
-            f" RESSEQ={structure.zn_resseq} ATOM=ZN\n"
-        )
-        for r in range(4):
-            s  = structure.s[r]
-            cb = structure.cb[r]
-            ca = structure.ca[r]
-            res  = structure.res_names[r]
-            ch   = structure.chains[r]
-            rsq  = structure.resseqs[r]
-            fh.write(
-                f"S   {s[0]:.6f}  {s[1]:.6f}  {s[2]:.6f}"
-                f"  # RES={res} CHAIN={ch} RESSEQ={rsq} ATOM=SG\n"
-            )
-            fh.write(
-                f"C   {cb[0]:.6f}  {cb[1]:.6f}  {cb[2]:.6f}"
-                f"  # RES={res} CHAIN={ch} RESSEQ={rsq} ATOM=CB\n"
-            )
-            fh.write(
-                f"C   {ca[0]:.6f}  {ca[1]:.6f}  {ca[2]:.6f}"
-                f"  # RES={res} CHAIN={ch} RESSEQ={rsq} ATOM=CA\n"
-            )
+        for (ridx, aname, elem, is_coord), xyz in zip(meta, coords):
+            if ridx < 0:
+                fh.write(
+                    f"{elem:<2} {xyz[0]:.6f}  {xyz[1]:.6f}  {xyz[2]:.6f}"
+                    f"  # RES={structure.zn_res} CHAIN={structure.zn_chain}"
+                    f" RESSEQ={structure.zn_resseq} ATOM=ZN\n"
+                )
+            else:
+                r = structure.residues[ridx]
+                fh.write(
+                    f"{elem:<2} {xyz[0]:.6f}  {xyz[1]:.6f}  {xyz[2]:.6f}"
+                    f"  # RES={r.res_name} CHAIN={r.chain} RESSEQ={r.resseq}"
+                    f" ATOM={aname} COORD={'TRUE' if is_coord else 'FALSE'}\n"
+                )
 
 # ---------------------------------------------------------------------------
 # Weighted Kabsch superposition
@@ -305,31 +507,53 @@ def weighted_kabsch(
 # Matching-minimized structural RMSD (metric)
 # ---------------------------------------------------------------------------
 
-_ALL_PERMS: list[list[int]] = [list(p) for p in permutations(range(4))]
+def class_preserving_perms(res_types: list) -> list:
+    """All residue re-orderings that keep each slot's matching class fixed.
+
+    `res_types` is the canonical class list (e.g. ['CYS','CYS','HIS','HIS']).
+    A returned perm maps slot i -> source residue index perm[i], permuting only
+    within each class.  For 4 identical Cys this yields all 4! = 24 orderings
+    (backwards-compatible); for 2 Cys + 2 His it yields 2!·2! = 4, etc.
+    """
+    by_class: dict = defaultdict(list)
+    for i, t in enumerate(res_types):
+        by_class[t].append(i)
+    classes = sorted(by_class)
+    per_class = [list(permutations(by_class[c])) for c in classes]
+    perms: list = []
+    for combo in product(*per_class):
+        perm = [0] * len(res_types)
+        for c, order in zip(classes, combo):
+            for slot, src in zip(by_class[c], order):
+                perm[slot] = src
+        perms.append(perm)
+    return perms
 
 
 def _heavy_perm(B: Structure, perm: list[int]) -> np.ndarray:
-    return np.vstack([B.zn[None], B.s[perm], B.cb[perm], B.ca[perm]])
+    """(M, 3) heavy coordinates of B with residues reordered by perm."""
+    return np.vstack([B.zn[None]] + [B.residues[perm[i]].arm() for i in range(len(perm))])
+
+
+def _atom_zn_dists(structure: Structure, order: list) -> np.ndarray:
+    """Per heavy-atom distance to Zn, Zn slot = 1.0 sentinel, residues in `order`."""
+    d = [1.0]
+    for ri in order:
+        r = structure.residues[ri]
+        for a in r.arm_names():
+            d.append(float(np.linalg.norm(r.coords[a] - structure.zn)))
+    return np.array(d)
 
 
 def _zn_distance_weights(A: Structure, B: Structure, perm: list[int]) -> np.ndarray:
-    """(13,) weight vector = 1 / avg_Zn_distance for a given residue permutation of B.
+    """(M,) weight vector = 1 / avg_Zn_distance for a residue permutation of B.
 
-    For each atom slot i, D_i = (dist(A_atom_i, A.zn) + dist(B_atom_perm[i], B.zn)) / 2,
-    weight = 1/D_i.  Zn itself uses a sentinel distance of 1.0 Å → weight = 1.0.
+    Slot i pairs A's residue i with B's residue perm[i] (same class, same arm),
+    so the arms line up atom-for-atom.  weight = 1 / ((d_A + d_B) / 2);
+    Zn uses a 1.0 Å sentinel → weight 1.0.
     """
-    d_A = np.array([
-        1.0,  # Zn sentinel
-        *[np.linalg.norm(A.s[i]  - A.zn) for i in range(4)],
-        *[np.linalg.norm(A.cb[i] - A.zn) for i in range(4)],
-        *[np.linalg.norm(A.ca[i] - A.zn) for i in range(4)],
-    ])
-    d_B = np.array([
-        1.0,  # Zn sentinel
-        *[np.linalg.norm(B.s[perm[i]]  - B.zn) for i in range(4)],
-        *[np.linalg.norm(B.cb[perm[i]] - B.zn) for i in range(4)],
-        *[np.linalg.norm(B.ca[perm[i]] - B.zn) for i in range(4)],
-    ])
+    d_A = _atom_zn_dists(A, list(range(A.n_res())))
+    d_B = _atom_zn_dists(B, perm)
     return 1.0 / ((d_A + d_B) / 2.0)
 
 
@@ -339,20 +563,24 @@ def structural_rmsd(
     w_type: dict | str,
     allow_reflection: bool = True,
 ) -> tuple[float, list[int], tuple]:
-    """Matching-minimized RMSD over all 4! residue permutations of B.
+    """Matching-minimized RMSD over class-preserving residue permutations of B.
 
-    Returns (rmsd, best_perm, (R, t)).
-    When w_type == DISTANCE_WEIGHTS, per-atom weights are 1/avg_Zn_distance and
-    are recomputed for each permutation (since permuting B changes which residue
-    occupies each slot).
+    Returns (rmsd, best_perm, (R, t)).  Cys never matches His; His-ND1 and
+    His-NE2 are both "His" so they can match (their geometric difference shows
+    up in the RMSD).  If A and B have different composition the RMSD is infinite.
+    When w_type == DISTANCE_WEIGHTS, per-atom weights are recomputed per perm.
     """
+    if A.composition() != B.composition():
+        return math.inf, list(range(A.n_res())), (np.eye(3), np.zeros(3))
+
     A_heavy = A.heavy()
+    res_types = list(A.composition())
     best_rmsd = math.inf
-    best_perm = list(range(4))
+    best_perm = list(range(len(res_types)))
     best_Rt: tuple = (np.eye(3), np.zeros(3))
     _static_w = None if w_type == DISTANCE_WEIGHTS else A.w_vec(w_type)
 
-    for perm in _ALL_PERMS:
+    for perm in class_preserving_perms(res_types):
         w = _zn_distance_weights(A, B, perm) if w_type == DISTANCE_WEIGHTS else _static_w
         R, t, rmsd = weighted_kabsch(_heavy_perm(B, perm), A_heavy, w, allow_reflection)
         if rmsd < best_rmsd:
@@ -361,6 +589,166 @@ def structural_rmsd(
             best_Rt = (R, t)
 
     return best_rmsd, best_perm, best_Rt
+
+def list_structure_files(xyz_dir: Path, glob_pat: str = "*.xyz") -> list:
+    """List candidate XYZ files under xyz_dir.
+
+    `.pc` / `.gzmat` are excluded by the `*.xyz` pattern.  `*-extended.xyz`
+    files are rejected by default (the His datasets ship both a full-pocket
+    `*_Zn-extended.xyz` and a coordinating-cluster `*_Zn.xyz` for each
+    structure — they parse to the same site, so keeping only the non-extended
+    one leaves a single file per structure).  If the glob pattern itself asks
+    for extended files (contains "extended"), they are kept.
+    """
+    files = sorted(xyz_dir.glob(glob_pat))
+    if "extended" not in glob_pat.lower():
+        files = [f for f in files if "-extended" not in f.stem.lower()]
+    return files
+
+
+def count_heavy_atoms(path: Path) -> Optional[int]:
+    """Count non-hydrogen atoms in an XYZ file (all atoms, not just the arm)."""
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return None
+    n = 0
+    for line in lines[2:]:
+        parts = line.split("#", 1)[0].split()
+        if len(parts) < 4:
+            continue
+        try:
+            float(parts[1]); float(parts[2]); float(parts[3])
+        except ValueError:
+            continue
+        if parts[0].strip().upper() in ("H", "D"):
+            continue
+        n += 1
+    return n
+
+
+def filter_by_modal_atom_count(paths: list) -> tuple:
+    """Keep files whose heavy-atom count equals the modal count across `paths`.
+
+    Files that differ from the mode are likely truncated/incomplete or a
+    different coordination (not a true conformation) and are dropped.  Files
+    whose atom count can't be read are kept (parse handles them downstream).
+    Returns (kept_paths, dropped [(path, count), ...], modal_count).
+    """
+    counts: dict = {}
+    for p in paths:
+        c = count_heavy_atoms(p)
+        if c is not None:
+            counts[p] = c
+    if not counts:
+        return list(paths), [], None
+    mode = Counter(counts.values()).most_common(1)[0][0]
+    kept = [p for p in paths if counts.get(p, mode) == mode]
+    dropped = [(p, counts[p]) for p in paths if p in counts and counts[p] != mode]
+    return kept, dropped, mode
+
+
+def filter_by_modal_coord_count(structures: list) -> tuple:
+    """Keep structures whose coordinating-residue heavy-atom count is modal.
+
+    The count (`Structure.coord_heavy_count`) covers only the coordinating
+    residues by RESSEQ + Zn, so waters and co-ligands (SO4, GLU, IMP, …) inside
+    the cluster cutoff don't affect it — those files are kept, not dropped.
+    A structure is dropped only if its *coordinating* residues have an unusual
+    atom count (truncated / altloc / partial-occupancy — "not a true
+    conformation").  Returns (kept, dropped [(id, count), ...], modal_count).
+    """
+    if not structures:
+        return [], [], None
+    mode = Counter(s.coord_heavy_count for s in structures).most_common(1)[0][0]
+    kept    = [s for s in structures if s.coord_heavy_count == mode]
+    dropped = [(s.id, s.coord_heavy_count) for s in structures
+               if s.coord_heavy_count != mode]
+    return kept, dropped, mode
+
+
+def filter_extra_coord_ligands(structures: list) -> tuple:
+    """Drop structures with a coordinating ligand that isn't Cys/His or water.
+
+    A clean Cys/His site coordinates Zn only through Cys/His (and, tolerated,
+    water).  A COORD=TRUE GLU/ASP/SO4/IMP/… means it's a mixed-ligand site, not
+    the intended coordination, so it's rejected.  Returns (kept, dropped
+    [(id, ligand_names), ...]).
+    """
+    kept    = [s for s in structures if not s.extra_coord_ligands]
+    dropped = [(s.id, s.extra_coord_ligands) for s in structures
+               if s.extra_coord_ligands]
+    return kept, dropped
+
+
+def gather_structures(xyz_dir: Path, glob_pat: str = "*.xyz",
+                      desc: str = "parsing", show_progress: bool = True) -> tuple:
+    """List → parse → reject mixed-ligand → modal coord-count → majority-composition.
+
+    Parsing keeps only the coordinating Cys/His arms (waters and non-coordinating
+    pocket atoms are discarded); structures with a *coordinating* non-Cys/His
+    ligand are rejected outright; the modal filter then measures the true
+    coordination.  Returns (structures, report).  `report` keys: n_listed,
+    modal_atom_count, dropped_extra_ligand, dropped_atomcount, n_parse_fail,
+    dropped_composition, n_kept, composition.
+    """
+    files = list_structure_files(xyz_dir, glob_pat)
+    n_listed = len(files)
+    it = tqdm.tqdm(files, desc=desc, leave=False) if show_progress else files
+    parsed = [s for p in it if (s := parse_structure(p)) is not None]
+    n_parse_fail = len(files) - len(parsed)
+    parsed, dropped_extra = filter_extra_coord_ligands(parsed)
+    structures, dropped_atomcount, mode = filter_by_modal_coord_count(parsed)
+    structures, dropped_comp = filter_majority_composition(structures)
+    report = {
+        "n_listed": n_listed,
+        "modal_atom_count": mode,
+        "dropped_extra_ligand": dropped_extra,
+        "dropped_atomcount": dropped_atomcount,
+        "n_parse_fail": n_parse_fail,
+        "dropped_composition": dropped_comp,
+        "n_kept": len(structures),
+        "composition": structures[0].composition() if structures else None,
+    }
+    return structures, report
+
+
+def print_gather_report(report: dict) -> None:
+    """Print a human-readable summary of gather_structures()."""
+    extra = report.get("dropped_extra_ligand") or []
+    if extra:
+        ligands = sorted({lig for _, ligs in extra for lig in ligs})
+        print(f"  {len(extra)} structures dropped "
+              f"(extra coordinating ligand: {', '.join(ligands)})")
+    if report["dropped_atomcount"]:
+        print(f"  {len(report['dropped_atomcount'])} structures dropped "
+              f"(coordinating-atom count ≠ modal {report['modal_atom_count']})")
+    if report["n_parse_fail"]:
+        print(f"  {report['n_parse_fail']} files failed to parse")
+    if report["dropped_composition"]:
+        print(f"  {len(report['dropped_composition'])} structures dropped "
+              f"(composition ≠ majority)")
+    comp = report["composition"]
+    print(f"Kept {report['n_kept']} structures" + (f"  Composition: {comp}" if comp else ""))
+
+
+def filter_majority_composition(structures: list) -> tuple:
+    """Keep only structures whose composition matches the most common one.
+
+    All matching/alignment requires a single shared composition (same number of
+    Cys and His).  Datasets are organised per composition, so this normally keeps
+    everything; it guards against stray files.  Returns (kept, dropped).
+    """
+    if not structures:
+        return [], []
+    counts: dict = defaultdict(int)
+    for s in structures:
+        counts[s.composition()] += 1
+    majority = max(counts, key=lambda c: counts[c])
+    kept = [s for s in structures if s.composition() == majority]
+    dropped = [s for s in structures if s.composition() != majority]
+    return kept, dropped
+
 
 # ---------------------------------------------------------------------------
 # Clustering pipeline

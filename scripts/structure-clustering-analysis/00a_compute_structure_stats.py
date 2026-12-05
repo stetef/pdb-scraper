@@ -48,7 +48,8 @@ import numpy as np
 import tqdm
 
 sys.path.insert(0, str(Path(__file__).parent))
-from utils import parse_structure, Structure
+from utils import (parse_structure, Structure,
+                   list_structure_files, gather_structures, print_gather_report)
 
 
 # ---------------------------------------------------------------------------
@@ -106,31 +107,34 @@ def _dihedral_deg(p0: np.ndarray, p1: np.ndarray,
 
 
 def compute_geometry(s: Structure) -> dict:
-    """Compute all geometry stats from a Structure."""
+    """Compute all geometry stats from a Structure (any Cys/His composition)."""
     zn = s.zn
 
-    # Cα tetrahedron volume
-    ca = s.ca  # (4, 3), sorted by RESSEQ via parse_structure
-    v1 = ca[1] - ca[0]
-    v2 = ca[2] - ca[0]
-    v3 = ca[3] - ca[0]
-    volume = float(abs(float(np.dot(v1, np.cross(v2, v3)))) / 6.0)
+    ca    = np.array([r.coords["CA"] for r in s.residues])            # (n, 3)
+    coord = np.array([r.coords[r.coord_atom] for r in s.residues])    # ligands
 
-    # q_tetra (coordinating SG atoms, then Cα)
-    q_coord = _q_tetra(s.s, zn)
-    q_ca    = _q_tetra(s.ca, zn)
+    # Cα tetrahedron volume (only well-defined for 4 coordinating residues)
+    if len(ca) == 4:
+        v1, v2, v3 = ca[1] - ca[0], ca[2] - ca[0], ca[3] - ca[0]
+        volume = f"{abs(float(np.dot(v1, np.cross(v2, v3)))) / 6.0:.4f}"
+    else:
+        volume = ""
 
-    # Zn→SG→Cβ→Cα dihedral per residue
-    dihedrals: list[Optional[float]] = []
-    for r in range(4):
-        d = _dihedral_deg(zn, s.s[r], s.cb[r], s.ca[r])
-        dihedrals.append(d)
+    # q_tetra (coordinating atoms — SG/ND1/NE2 — then Cα)
+    q_coord = _q_tetra(coord, zn)
+    q_ca    = _q_tetra(ca, zn)
+
+    # Zn→ligand→Cβ→Cα dihedral per residue (ligand = SG for Cys, ND1/NE2 for His)
+    dihedrals: list[Optional[float]] = [
+        _dihedral_deg(zn, r.coords[r.coord_atom], r.coords["CB"], r.coords["CA"])
+        for r in s.residues
+    ]
 
     valid_d = [d for d in dihedrals if d is not None]
     dihedral_mean = float(np.mean(valid_d)) if valid_d else None
 
     row: dict = {
-        "volume_A3":            f"{volume:.4f}",
+        "volume_A3":            volume,
         "q_tetra_coord":        f"{q_coord:.4f}" if q_coord is not None else "",
         "q_tetra_ca":           f"{q_ca:.4f}"    if q_ca    is not None else "",
         "cys_dihedral_mean_deg": f"{dihedral_mean:.2f}" if dihedral_mean is not None else "",
@@ -170,20 +174,22 @@ def _parse_xyz_header(path: Path) -> dict:
 
 
 def _parse_xyz_residues(path: Path) -> dict:
-    """Return RESSEQ-sorted list of (chain, resseq) for Zn and coordinating CYS,
-    plus SEC annotation for each CYS from its CA atom.
+    """Collect Zn plus the coordinating residues (Cys and/or His) and their SEC.
 
-    Returns {"zn": (chain, resseq), "cys": [(chain, resseq), ...],
-             "cys_sec": {(chain, resseq): sec_string}}
-    Only reads heavy atoms (skips H lines).
+    Returns {"zn": (chain, resseq),
+             "coord": [(chain, resseq, res_type), ...]  # Cys before His, by RESSEQ
+             "coord_sec": {(chain, resseq): sec_string}}
+    When COORD=TRUE flags are present only flagged residues are kept; otherwise
+    every Cys/His residue is taken.  Only reads heavy atoms (skips H lines).
     """
-    result: dict = {"zn": None, "cys": [], "cys_sec": {}}
+    result: dict = {"zn": None, "coord": [], "coord_sec": {}}
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
         return result
 
-    seen_cys: set[tuple[str, int]] = set()
+    # (chain, resseq) -> {"res":.., "sec":.., "flagged":bool}
+    seen: dict[tuple[str, int], dict] = {}
     for line in lines[2:]:
         if "#" not in line:
             continue
@@ -200,49 +206,63 @@ def _parse_xyz_residues(path: Path) -> dict:
             continue
         if res == "ZN" and atom == "ZN":
             result["zn"] = (chain, resseq)
-        elif res == "CYS":
+        elif res in ("CYS", "HIS"):
             key = (chain, resseq)
-            if key not in seen_cys:
-                seen_cys.add(key)
-                result["cys"].append(key)
+            e = seen.setdefault(key, {"res": res, "sec": "", "flagged": False})
+            if meta.get("COORD", "").upper() == "TRUE":
+                e["flagged"] = True
             if atom == "CA":
-                result["cys_sec"][key] = _parse_sec(comment)
+                e["sec"] = _parse_sec(comment)
 
-    result["cys"].sort()  # sort by (chain, resseq) to match parse_structure ordering
+    any_flag = any(e["flagged"] for e in seen.values())
+    _rank = {"CYS": 0, "HIS": 1}
+    coord = [(c, rs, e["res"]) for (c, rs), e in seen.items()
+             if (e["flagged"] or not any_flag)]
+    coord.sort(key=lambda t: (_rank[t[2]], t[1], t[0]))  # match parse_structure order
+    result["coord"] = coord
+    for (c, rs), e in seen.items():
+        result["coord_sec"][(c, rs)] = e["sec"]
     return result
 
 
-def compute_family_string(
-    cys_keys: list[tuple[str, int]],
-    cys_sec: dict[tuple[str, int], str],
-) -> str:
-    """Build family string from sorted (chain, resseq) list + SEC annotation map.
+_RES_LETTER = {"CYS": "C", "HIS": "H"}
 
-    Single chain example:  Cx2Cx2Cx8C-LHLL
-    Two-chain example:     Cx2C-Cx8C-LH-LL
+
+def compute_family_string(
+    coord_keys: list[tuple[str, int, str]],
+    coord_sec: dict[tuple[str, int], str],
+) -> str:
+    """Build family string from a sorted (chain, resseq, res_type) list + SEC map.
+
+    A one-letter code per coordinating residue (C=Cys, H=His), grouped by chain,
+    with residue spacing between consecutive positions.
+    Single-chain 4-Cys example:  Cx2Cx2Cx8C-LHLL
+    Mixed 2-Cys-2-His example:    Cx2Hx8C-Hx3C-... (sequence order within chain)
     """
-    if len(cys_keys) != 4:
+    if len(coord_keys) != 4:
         return ""
 
-    # Group by chain preserving sort order
-    chain_groups: dict[str, list[tuple[int, str]]] = {}
+    # Group by chain, ordering residues within a chain by RESSEQ.
+    chain_groups: dict[str, list[tuple[int, str, str]]] = {}
     chain_order: list[str] = []
-    for chain, resseq in cys_keys:
+    for chain, resseq, rtype in coord_keys:
         if chain not in chain_groups:
             chain_groups[chain] = []
             chain_order.append(chain)
-        sec = cys_sec.get((chain, resseq), "")
-        chain_groups[chain].append((resseq, sec))
+        sec = coord_sec.get((chain, resseq), "")
+        chain_groups[chain].append((resseq, rtype, sec))
+    for chain in chain_groups:
+        chain_groups[chain].sort()
 
     c_parts: list[str] = []
     s_parts: list[str] = []
-    for chain in chain_order:
+    for chain in sorted(chain_order):
         residues = chain_groups[chain]
-        c_str = "C"
+        c_str = _RES_LETTER.get(residues[0][1], "?")
         for i in range(len(residues) - 1):
             spacing = residues[i + 1][0] - residues[i][0] - 1
-            c_str += f"x{spacing}C"
-        s_str = "".join(_SEC_ABBREV.get(sec, "?") for _, sec in residues)
+            c_str += f"x{spacing}{_RES_LETTER.get(residues[i + 1][1], '?')}"
+        s_str = "".join(_SEC_ABBREV.get(sec, "?") for _, _, sec in residues)
         c_parts.append(c_str)
         s_parts.append(s_str)
 
@@ -253,41 +273,58 @@ def compute_family_string(
 # PDB parsing
 # ---------------------------------------------------------------------------
 
-_RWORK_RE = re.compile(r"R VALUE\s+\(WORKING SET\)\s*:\s*([\d.]+)")
-_RFREE_RE  = re.compile(r"FREE R VALUE\s*:\s*([\d.]+)")
+# Anchor to the start of the REMARK 3 line so the label is the *whole* field
+# name.  Otherwise .search() also matches sub-records like
+# "BIN R VALUE (WORKING SET)" and "ESTIMATED ERROR OF ... FREE R VALUE",
+# whose values are unrelated to the overall R-factors.
+_RWORK_RE = re.compile(r"^REMARK\s+3\s+R VALUE\s+\(WORKING SET\)\s*:\s*([\d.]+)")
+_RFREE_RE  = re.compile(r"^REMARK\s+3\s+FREE R VALUE\s*:\s*([\d.]+)")
+
+
+# Sidechain + Cα heavy-atom names whose B-factors are averaged, per residue type.
+_BFACTOR_ATOMS = {
+    "CYS": {"CA", "CB", "SG"},
+    "HIS": {"CA", "CB", "CG", "ND1", "CD2", "CE1", "NE2"},
+}
 
 
 def _parse_pdb_stats(
     pdb_path: Path,
     zn_chain: str,
     zn_resseq: int,
-    cys_list: list[tuple[str, int]],
+    coord_list: list[tuple[str, int, str]],
 ) -> dict:
     """Extract R-factors and B-factors from a PDB file.
 
-    Returns dict with r_work, r_free, zn_bfactor, coord_cys_N_bfactor_avg.
-    Empty strings for any field not found.
+    Returns dict with r_work, r_free, zn_bfactor, and per coordinating residue
+    coord_cys_N_bfactor_avg / coord_his_N_bfactor_avg (N indexes within each
+    type, in coord_list order).  Empty strings for any field not found.
     """
     result: dict = {
         "r_work": "", "r_free": "", "zn_bfactor": "",
     }
     for i in range(1, 5):
         result[f"coord_cys_{i}_bfactor_avg"] = ""
+        result[f"coord_his_{i}_bfactor_avg"] = ""
 
     try:
         text = pdb_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return result
 
-    # R-factors from REMARK 3 (take the last match to handle duplicates)
+    # R-factors from REMARK 3 (take the first match; anchored regexes reject
+    # BIN / ESTIMATED ERROR sub-records).
     r_work_val = r_free_val = None
     for line in text.splitlines():
-        if line.startswith("REMARK   3"):
-            m = _RWORK_RE.search(line)
-            if m and "FREE" not in line:
+        if not line.startswith("REMARK   3"):
+            continue
+        if r_work_val is None:
+            m = _RWORK_RE.match(line)
+            if m:
                 r_work_val = m.group(1)
-            m = _RFREE_RE.search(line)
-            if m and "SIZE" not in line and "COUNT" not in line and "TEST" not in line:
+        if r_free_val is None:
+            m = _RFREE_RE.match(line)
+            if m:
                 r_free_val = m.group(1)
 
     if r_work_val:
@@ -296,7 +333,8 @@ def _parse_pdb_stats(
         result["r_free"] = r_free_val
 
     # Atom-level B-factors
-    cys_bf: dict[tuple[str, int], dict[str, float]] = {}
+    res_type_by_key = {(c, rs): rt for c, rs, rt in coord_list}
+    coord_bf: dict[tuple[str, int], dict[str, float]] = {}
     zn_bf: Optional[float] = None
 
     for line in text.splitlines():
@@ -318,20 +356,28 @@ def _parse_pdb_stats(
                 and chain == zn_chain and resseq == zn_resseq:
             zn_bf = bf_val
 
-        # CYS sidechain + Cα atoms
-        if rec == "ATOM" and atom_name in ("CA", "CB", "SG"):
+        # Coordinating Cys/His sidechain + Cα atoms
+        if rec == "ATOM":
             key = (chain, resseq)
-            if key in set(cys_list):
-                cys_bf.setdefault(key, {})[atom_name] = bf_val
+            rt = res_type_by_key.get(key)
+            if rt is not None and atom_name in _BFACTOR_ATOMS[rt]:
+                coord_bf.setdefault(key, {})[atom_name] = bf_val
 
     if zn_bf is not None:
         result["zn_bfactor"] = f"{zn_bf:.3f}"
 
-    for i, key in enumerate(cys_list[:4], start=1):
-        atoms = cys_bf.get(key, {})
-        vals = [v for v in atoms.values()]
+    # Number each coordinating residue within its own type (Cys 1..; His 1..).
+    type_counter = {"CYS": 0, "HIS": 0}
+    for chain, resseq, rtype in coord_list:
+        type_counter[rtype] += 1
+        i = type_counter[rtype]
+        if i > 4:
+            continue
+        atoms = coord_bf.get((chain, resseq), {})
+        vals = list(atoms.values())
         if vals:
-            result[f"coord_cys_{i}_bfactor_avg"] = f"{sum(vals)/len(vals):.3f}"
+            col = "coord_cys" if rtype == "CYS" else "coord_his"
+            result[f"{col}_{i}_bfactor_avg"] = f"{sum(vals) / len(vals):.3f}"
 
     return result
 
@@ -345,14 +391,22 @@ def compute_stats(
     pdb_dir: Optional[Path],
     out_csv: Path,
     force: bool = False,
+    glob_pat: str = "*.xyz",
 ) -> None:
     if out_csv.exists() and not force:
         print(f"Stats CSV already exists: {out_csv}  (use --force to recalculate)")
         return
 
-    xyz_files = sorted(xyz_dir.glob("*.xyz"))
-    if not xyz_files:
+    # Apply the same selection the clustering scripts use (reject -extended /
+    # .pc / .gzmat, drop off-modal coordinating-atom counts and off-composition
+    # structures) so stats cover exactly the clustered structures.
+    all_files = list_structure_files(xyz_dir, glob_pat)
+    if not all_files:
         raise SystemExit(f"No XYZ files found in {xyz_dir}")
+    kept_structs, report = gather_structures(xyz_dir, glob_pat, desc="scanning")
+    print_gather_report(report)
+    kept_ids = {s.id for s in kept_structs}
+    xyz_files = [p for p in all_files if p.stem in kept_ids]
 
     print(f"Computing stats for {len(xyz_files)} XYZ files …")
 
@@ -369,6 +423,8 @@ def compute_stats(
         "zn_bfactor",
         "coord_cys_1_bfactor_avg", "coord_cys_2_bfactor_avg",
         "coord_cys_3_bfactor_avg", "coord_cys_4_bfactor_avg",
+        "coord_his_1_bfactor_avg", "coord_his_2_bfactor_avg",
+        "coord_his_3_bfactor_avg", "coord_his_4_bfactor_avg",
     ]
 
     out_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -400,17 +456,17 @@ def compute_stats(
 
             # --- Family string (always computed from XYZ CA atom SEC tags) ---
             res_meta = _parse_xyz_residues(xyz_path)
-            row["family"] = compute_family_string(res_meta["cys"], res_meta["cys_sec"])
+            row["family"] = compute_family_string(res_meta["coord"], res_meta["coord_sec"])
 
             # --- PDB stats ---
             if pdb_dir is not None:
                 pdb_path = pdb_dir / f"{pdb_id}.pdb"
                 if pdb_path.is_file():
-                    zn_info  = res_meta["zn"]
-                    cys_list = res_meta["cys"]
+                    zn_info    = res_meta["zn"]
+                    coord_list = res_meta["coord"]
                     if zn_info is not None:
                         pdb_stats = _parse_pdb_stats(
-                            pdb_path, zn_info[0], zn_info[1], cys_list
+                            pdb_path, zn_info[0], zn_info[1], coord_list
                         )
                         row.update(pdb_stats)
                 else:
@@ -432,6 +488,9 @@ def main() -> int:
     )
     parser.add_argument("--xyz-dir", type=Path, required=True,
                         help="Directory containing .xyz files.")
+    parser.add_argument("--glob", type=str, default="*.xyz",
+                        help="Filename pattern within --xyz-dir (default: *.xyz). "
+                             "Use '*_Zn-extended.xyz' for His dirs holding both variants.")
     parser.add_argument("--pdb-dir", type=Path, default=None,
                         help="Directory containing <pdbid>.pdb files for B-factor and R-factor extraction.")
     parser.add_argument("--out-csv", type=Path, default=None,
@@ -450,7 +509,7 @@ def main() -> int:
 
     out_csv = (args.out_csv or xyz_dir / "structure_stats.csv").expanduser().resolve()
 
-    compute_stats(xyz_dir, pdb_dir, out_csv, force=args.force)
+    compute_stats(xyz_dir, pdb_dir, out_csv, force=args.force, glob_pat=args.glob)
     return 0
 
 

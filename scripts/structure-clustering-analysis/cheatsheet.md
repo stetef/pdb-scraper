@@ -3,6 +3,11 @@
 All commands are run from the repo root with `uv run python`.
 Scripts live in `scripts/structure-clustering-analysis/`.
 
+Works on any 4-coordinate Zn site — **4cys, 3cys1his, 2cys2his, 1cys3his, 4his**.
+Composition is auto-detected from the input files; you don't specify it. See the
+[Mixed Cys/His datasets](#mixed-cyshis-datasets) section for the one
+input-path difference.
+
 ---
 
 ## One-command orchestrator (recommended)
@@ -39,6 +44,63 @@ uv run python scripts/structure-clustering-analysis/00_orchestrate.py \
 
 ---
 
+## Mixed Cys/His datasets
+
+Same scripts, same commands — only the **input path** differs. The His datasets
+ship raw pocket XYZ (`COORD=TRUE` tags mark the ligating residues), not cleaned
+13-atom files. Point at those and skip the Cys-specific H cleanup:
+
+```bash
+uv run python scripts/structure-clustering-analysis/00_orchestrate.py \
+    --base-dir data/large-cys-his-datasets/2cys2his-large \
+    --xyz-subdir output/xyz_files \
+    --skip-cleanup
+```
+
+**Automatic input filtering** (no flags needed):
+
+1. `.pc` and `.gzmat` are ignored (only `*.xyz` is read).
+2. `*-extended.xyz` duplicates are rejected — each His structure ships as both
+   `*_Zn-extended.xyz` (full pocket) and `*_Zn.xyz` (coordinating cluster);
+   they parse to the same site, so only the non-extended one is kept, leaving
+   **one file per structure**.
+3. **Mixed-ligand rejection** — a structure is dropped if any *coordinating*
+   (`COORD=TRUE`) residue is neither Cys/His nor water. A 4-His site must
+   coordinate Zn only through 4 His (SO4/GLU/IMP/inhibitor ligands →
+   rejected). Coordinating water is tolerated (ignored). This mainly affects
+   4his-large (catalytic zinc-enzyme sites with a 4th exchangeable ligand).
+4. **Modal coordinating-atom-count filter** — counts the heavy atoms of the
+   coordinating Cys/His residues *only* (by RESSEQ, + Zn). A structure is
+   dropped only if its coordinating residues have a non-modal atom count
+   (truncated / altloc — "not a true conformation").
+5. **Majority-composition filter** — structures whose Cys/His makeup differs
+   from the majority are dropped.
+
+Each drop is reported, e.g. `19 structures dropped (extra coordinating ligand: GLU, SO4, …)`.
+To override the extended rejection, pass `--xyz-glob '*-extended.xyz'` (a
+pattern containing "extended" disables the auto-reject).
+
+What changes automatically per composition:
+
+| Composition | Atoms/site | A1 feature dim | Class-preserving perms |
+|---|---|---|---|
+| 4cys       | 13 | 39 | 4! = 24 |
+| 3cys1his   | 17 | 51 | 3!·1! = 6 |
+| 2cys2his   | 21 | 63 | 2!·2! = 4 |
+| 1cys3his   | 25 | 75 | 1!·3! = 6 |
+| 4his       | 29 | 87 | 4! = 24 |
+
+- **Cys arm** = (SG, Cβ, Cα); **His arm** = full imidazole ring
+  (CG, ND1, CD2, CE1, NE2) + (Cβ, Cα). His ligand = whichever of ND1/NE2 is
+  closest to Zn.
+- **Matching** keeps two classes (Cys, His): Cys never maps onto His; a His
+  coordinating via ND1 *can* align onto one via NE2 (their difference shows up
+  as RMSD), so a single global R₀ always exists.
+- A dataset must be one composition; stray odd-composition files are dropped
+  with a warning.
+
+---
+
 ## Step-by-step
 
 ### 01 — H cleanup
@@ -55,7 +117,7 @@ uv run python scripts/structure-clustering-analysis/01_cleanup_xyz_hydrogens.py 
 uv run python scripts/structure-clustering-analysis/02_approach1_cartesian.py \
     --xyz-dir  data/large-cys-his-datasets/4cys-large/cleaned \
     --out-dir  data/large-cys-his-datasets/4cys-large/approach1 \
-    --k-min 10 --k-max 40
+    --k-min 15 --k-max 35
 ```
 
 Outputs: `labels.csv`, `medoids.csv`, `k_sweep.csv`, `aligned_xyz/`, `r0_id.txt`
@@ -67,7 +129,7 @@ Outputs: `labels.csv`, `medoids.csv`, `k_sweep.csv`, `aligned_xyz/`, `r0_id.txt`
 uv run python scripts/structure-clustering-analysis/03_approach2_zmatrix.py \
     --aligned-xyz-dir data/large-cys-his-datasets/4cys-large/approach1/aligned_xyz \
     --out-dir         data/large-cys-his-datasets/4cys-large/approach2 \
-    --k-min 10 --k-max 40
+    --k-min 15 --k-max 35
 
 # Standalone (re-computes R₀ from raw XYZ)
 uv run python scripts/structure-clustering-analysis/03_approach2_zmatrix.py \
@@ -81,7 +143,7 @@ uv run python scripts/structure-clustering-analysis/03_approach2_zmatrix.py \
 uv run python scripts/structure-clustering-analysis/04_approach3_piv.py \
     --xyz-dir  data/large-cys-his-datasets/4cys-large/cleaned \
     --out-dir  data/large-cys-his-datasets/4cys-large/approach3 \
-    --k-min 10 --k-max 40
+    --k-min 15 --k-max 35
 ```
 
 ### 05 — Validate one approach
@@ -141,9 +203,9 @@ trends upward with k and is not used for selection.
 
 | Parameter | Default | Where |
 |---|---|---|
-| `--k-min` | 10 | 02, 03, 04 |
-| `--k-max` | 40 | 02, 03, 04 |
-| `--k-step` | 2 | 02, 03, 04 |
+| `--k-min` | 15 | 02, 03, 04 |
+| `--k-max` | 35 | 02, 03, 04 |
+| `--k-step` | 1 | 02, 03, 04 |
 | `--convergence-tol` | 0.005 | 02 (R₀ iteration) |
 | `--max-ref-iter` | 10 | 02 (R₀ iteration) |
 | `--no-reflection` | off | 02, 03, 04 (off = merge enantiomers) |

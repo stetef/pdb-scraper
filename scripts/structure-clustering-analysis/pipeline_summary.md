@@ -1,17 +1,39 @@
-# Zn(Cys)₄ Structure Clustering Pipeline — Master Summary
+# Zn(Cys/His)₄ Structure Clustering Pipeline — Master Summary
 
 > See `cheatsheet.md` for quick-start commands.
 
 ---
 
+## 0. Composition generality
+
+The pipeline handles any 4-coordinate Zn site — **4cys, 3cys1his, 2cys2his, 1cys3his, 4his** — and
+auto-detects the composition from the input files. The geometric machinery (Kabsch, PCA, k-means,
+k-sweep, evaluation metric) is composition-agnostic; only two things vary with chemistry:
+
+1. **Per-residue arm and ligand atom.** Cys arm = (SG, Cβ, Cα), ligand = SG. His arm = the full
+   imidazole ring (CG, ND1, CD2, CE1, NE2) + (Cβ, Cα), ligand = whichever of ND1/NE2 is closest to
+   Zn. This makes the number of heavy atoms per site composition-dependent (13 for 4cys … 29 for
+   4his).
+2. **Residue matching classes.** Two classes — Cys and His. Cys never matches His. His-ND1 and
+   His-NE2 are the *same* class, so a His coordinating via ND1 can align onto one via NE2; their
+   geometric difference surfaces as RMSD rather than forbidding the match. This keeps a single global
+   R₀ possible even when a dataset mixes ND1/NE2 coordination (which they all do).
+
+A pure-Cys(4) dataset reduces exactly to the original behaviour (13 atoms, 39-D, 4! = 24 matchings).
+A run must be a single composition; stray odd files are dropped with a warning.
+
+---
+
 ## 1. Goal
 
-Cluster ~3000 DFT-relaxed Zn(Cys)₄ structures so that structures likely to produce similar EXAFS
-spectra are grouped together. Clusters are then sampled to build an ML training dataset with an even
-distribution of structurally distinct configurations, avoiding overrepresentation of near-duplicates.
+Cluster ~thousands of DFT-relaxed Zn coordination-site structures so that structures likely to
+produce similar EXAFS spectra are grouped together. Clusters are then sampled to build an ML training
+dataset with an even distribution of structurally distinct configurations, avoiding overrepresentation
+of near-duplicates.
 
-Each structure has **13 heavy atoms**: Zn + 4 × (S, Cβ, Cα). Each Cys arm terminates at Cα, which is
-fixed as the DFT boundary. Hydrogens are excluded throughout.
+Each structure is Zn + its coordinating-residue arms. For a **Zn(Cys)₄** site this is **13 heavy
+atoms**: Zn + 4 × (S, Cβ, Cα); His-containing sites are larger (the imidazole ring is kept). Each arm
+terminates at Cα, fixed as the DFT boundary. Hydrogens are excluded throughout.
 
 **Physical sensitivity hierarchy** (what drives spectral variation):
 1. Zn–S distances — first-shell single scattering, dominant EXAFS signal
@@ -45,8 +67,11 @@ cause large eigenvector rotations. This rules out inertia-tensor-based alignment
 
 ### Problem 2: Residue Ordering
 
-Four chemically equivalent Cys residues can be listed in any order across input files. Even after
-perfect rotational alignment, inconsistent listing order scrambles feature vectors.
+Chemically equivalent residues can be listed in any order across input files. Even after perfect
+rotational alignment, inconsistent listing order scrambles feature vectors. The joint solve
+enumerates only **class-preserving** permutations — residues are permuted within their matching class
+(Cys↔Cys, His↔His), never across. For 4cys this is all 4! = 24 orderings; for 2cys2his it is
+2!·2! = 4; for 3cys1his, 3!·1! = 6. Cys and His are never interchanged.
 
 **Why Zn–S distance sort fails:** All four Zn–S bonds are typically within ~0.05–0.1 Å of each
 other — near-ties are the norm. A sort-based canonical order can pair wrong sulfurs between otherwise
@@ -117,7 +142,7 @@ Key arguments:
 --base-dir        root for all outputs
 --xyz-subdir      raw XYZ subdir (default: output/xyz_files)
 --approaches      which to run: 1 2 3 or any subset (default: 1 3)
---k-min/max/step  k sweep range (default: 10..40 step 2)
+--k-min/max/step  k sweep range (default: 15..35 step 1)
 --weight-scheme   RMSD atom weighting: distance (default), equal, shell
 --skip-cleanup    bypass step 01, use xyz-subdir directly
 --force           re-run all steps
@@ -136,7 +161,7 @@ Cleans hydrogen and residue artifacts in Zn-centered XYZs:
 
 Shared library, not a standalone script. Key exports:
 
-- `Structure` dataclass — `id`, `zn (3,)`, `s/cb/ca (4,3)`. Residue index r: `s[r]`, `cb[r]`, `ca[r]` all belong to the same residue.
+- `Structure` dataclass — `id`, `zn (3,)`, `residues: list[Residue]` (canonical order: Cys before His, then by RESSEQ). Each `Residue` carries its `res_type`, `coord_atom` (the Zn ligand), and its arm `coords`. `structure.heavy()` returns the (M,3) array [Zn | arm₀ | arm₁ | …]. `composition()` gives the class signature; `class_preserving_perms(res_types)` enumerates the legal matchings.
 - `parse_structure(path)` — reads XYZ using `ATOM=` EOL tags (authoritative; connectivity not used)
 - `write_structure_xyz(structure, path)` — writes 13-atom XYZ
 - `weighted_kabsch(P, Q, w, allow_reflection)` — SVD-based Kabsch superposition with optional reflection
@@ -150,7 +175,7 @@ Shared library, not a standalone script. Key exports:
 
 Implements Approach 1 (Aligned Cartesian):
 - Parses XYZ using `ATOM=` tags
-- Runs fixed-point R₀ iteration: align all structures to current R₀ (joint 24-permutation search), recompute R₀ as dataset PCA medoid, repeat until convergence
+- Runs fixed-point R₀ iteration: align all structures to current R₀ (joint class-preserving permutation search), recompute R₀ as dataset PCA medoid, repeat until convergence
 - Features: 39-D flattened aligned Cartesian `[Zn | S0..3 | Cb0..3 | Ca0..3]`
 - Writes aligned XYZ to `aligned_xyz/` (consumed by Approach 2)
 
@@ -190,8 +215,10 @@ All three approaches use the same RMSD-based metrics, making the comparison fair
 
 ### Structural RMSD (the distance function)
 
-`structural_rmsd(A, B)` — minimum best-fit RMSD over all **4! = 24** residue matchings (Zn fixed;
-atoms within a residue never permuted), with reflection allowed. Cost per pair: 24×2 tiny 3×3 SVDs.
+`structural_rmsd(A, B)` — minimum best-fit RMSD over all **class-preserving** residue matchings (Zn
+fixed; atoms within a residue never permuted), with reflection allowed. The matching count is 24 for
+4cys, 4 for 2cys2his, 6 for 3cys1his, etc. Cost per pair: (n_perms)×2 tiny 3×3 SVDs. If A and B have
+different composition the RMSD is infinite (they cannot be matched).
 
 **Why not shortcut to a canonical ordering here:** even after the featurization-level ordering, the
 four Zn–S distances are near-degenerate, so a sort-based canonical order can pair wrong sulfurs,
@@ -204,9 +231,9 @@ independent of any approach's ordering — required for a fair cross-approach co
 |---|---|
 | `distance` (default) | weight = 1 / avg_Zn_distance per atom pair — atoms closer to Zn are weighted higher; Zn itself gets weight 1. |
 | `equal` | all atoms weighted uniformly (Zn=S=Cβ=Cα=1). |
-| `shell` | S=1, Cβ=0.5, Cα=0.5 — shell-distance proxy without actual geometry. |
+| `shell` | coordinating atom=1, all other arm atoms=0.5 — shell-distance proxy without actual geometry. |
 
-For `distance` weighting, each atom slot's weight is computed per structure pair *and* per residue permutation: D = (dist(A_atom, A.Zn) + dist(B_atom_perm, B.Zn)) / 2, weight = 1/D. Since permuting B's residues changes which atoms occupy each slot, weights are recomputed for each of the 24 permutations. Atoms close to Zn (S at ~2 Å) get the highest weight; Cα at ~4 Å gets the lowest.
+For `distance` weighting, each atom slot's weight is computed per structure pair *and* per residue permutation: D = (dist(A_atom, A.Zn) + dist(B_atom_perm, B.Zn)) / 2, weight = 1/D. Since permuting B's residues changes which atoms occupy each slot, weights are recomputed for each class-preserving permutation. Atoms close to Zn (ligand at ~2 Å) get the highest weight; Cα at ~4 Å gets the lowest.
 
 ### Medoid, Intra, Inter
 
@@ -230,7 +257,7 @@ maximum tested k. The raw ratio is still recorded in `k_sweep.csv` for reference
 
 ### k grid
 
-`k ∈ {10, 12, 14, …, 40}` (step 2, coarse sweep). Each approach selects its own optimal k.
+`k ∈ {15, 16, 17, …, 35}` (step 1). Each approach selects its own optimal k.
 
 ---
 
@@ -471,7 +498,7 @@ other tag) are ignored. Connectivity is not inferred from geometry except in PIV
 | Metric | k-selection objective | max ch_score | raw ratio also saved |
 | Metric | RMSD correspondence | matching-minimized (24) + reflection | |
 | Metric | atom weights | `distance` (1/avg_Zn_distance; default) | `equal` and `shell` also available via `--weight-scheme` |
-| Sweep | k grid | 10–40 step 2 (coarse) | fine sweep deferred |
+| Sweep | k grid | 15–35 step 1 | |
 | A1 | alignment | joint rotation+matching to global R₀ (24-enumeration) | |
 | A1 | R₀ method | dataset medoid in PCA space, fixed-point | fallback: Zn–S sort |
 | A1 | convergence_tol | 0.005 | < 0.5% structures change matching |
